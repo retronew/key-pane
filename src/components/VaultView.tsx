@@ -36,12 +36,12 @@ import {
   GlassDialogTitle,
 } from "@/components/liquid-glass/glass-dialog";
 import { GlassInput } from "@/components/liquid-glass/glass-input";
-import {
-  GlassPopover,
-  GlassPopoverContent,
-  GlassPopoverTrigger,
-} from "@/components/liquid-glass/glass-popover";
 import { AppTooltip } from "@/components/ui/AppTooltip";
+import {
+  GrowGlassPopover,
+  GrowGlassPopoverContent,
+  GrowGlassPopoverTrigger,
+} from "@/components/ui/GrowGlassPopover";
 import { NumberField } from "@/components/ui/NumberField";
 import { parseAmkBinary } from "@/lib/amkCodec";
 import { formatBytes } from "@/lib/format";
@@ -328,7 +328,7 @@ function FlashCapacityPopover({
   const isSpaceFull = remainingBytes !== null && remainingBytes <= 0;
 
   return (
-    <GlassPopover
+    <GrowGlassPopover
       open={open}
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);
@@ -338,9 +338,8 @@ function FlashCapacityPopover({
           });
         }
       }}
-      from="top"
     >
-      <GlassPopoverTrigger className="!h-8 !gap-2 !px-3 !font-mono !text-[11px] !font-normal tabular-nums">
+      <GrowGlassPopoverTrigger className="!h-8 !gap-2 !px-3 !font-mono !text-[11px] !font-normal tabular-nums">
         {flashCapacityBytes !== null ? (
           <>
             <span className="h-1.5 w-10 overflow-hidden rounded-full bg-black/12 dark:bg-white/18">
@@ -378,9 +377,9 @@ function FlashCapacityPopover({
         <ChevronDown
           className={`!size-3.5 opacity-60 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
         />
-      </GlassPopoverTrigger>
+      </GrowGlassPopoverTrigger>
 
-      <GlassPopoverContent over="edge" side="bottom" align="end" className="!w-[316px] !p-3.5">
+      <GrowGlassPopoverContent side="bottom" align="end" sideOffset={8} className="!w-[316px]">
         <div className="flex items-center justify-between px-0.5">
           <span className="text-xs font-medium text-neutral-900 dark:text-white">
             键盘闪存容量上限
@@ -526,8 +525,8 @@ function FlashCapacityPopover({
             </button>
           </div>
         </div>
-      </GlassPopoverContent>
-    </GlassPopover>
+      </GrowGlassPopoverContent>
+    </GrowGlassPopover>
   );
 }
 
