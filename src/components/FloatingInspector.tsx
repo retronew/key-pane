@@ -54,6 +54,12 @@ interface FloatingInspectorProps {
 }
 
 const BG_SWATCHES = ["#000000", "#111827", "#ffffff", "#0f172a"];
+const INSPECTOR_INPUT_OPTICS = {
+  shadow: 1,
+  shadowSoftness: 1,
+  shadowOffset: 1,
+  shadowFlush: false,
+} as const;
 
 export function FloatingInspector({
   theme,
@@ -493,6 +499,7 @@ export function FloatingInspector({
               size="sm"
               value={targetFileName}
               onValueChange={(v) => onChangeFileName(v.toUpperCase())}
+              optics={INSPECTOR_INPUT_OPTICS}
               maxLength={12}
               clearLabel="清空"
               placeholder="M0000001.CRS"

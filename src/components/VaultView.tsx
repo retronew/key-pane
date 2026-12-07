@@ -63,6 +63,12 @@ export interface DevicePreviewRecord {
 const STORAGE_VAULT_AUTOPLAY = "keypane:vault-autoplay";
 const STORAGE_VAULT_TAB = "keypane:vault-tab";
 const FLASH_CAPACITY_PRESETS_MB = [4, 8, 15, 16, 32] as const;
+const TOOLBAR_INPUT_OPTICS = {
+  shadow: 1,
+  shadowSoftness: 1,
+  shadowOffset: 1,
+  shadowFlush: false,
+} as const;
 const parsedLibraryAmkCache = new Map<string, DecodedFrame[]>();
 
 function loadVaultTabPref(connected: boolean): "device" | "library" {
@@ -818,6 +824,7 @@ export function VaultView({
               size="sm"
               value={search}
               onValueChange={setSearch}
+              optics={TOOLBAR_INPUT_OPTICS}
               start={<Search />}
               clearLabel="清空"
               placeholder="搜索素材..."

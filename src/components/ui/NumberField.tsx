@@ -35,10 +35,10 @@ const FIELD_OPTICS: GlassOptics = {
   rim: 0.75,
   mirror: 0.25,
   saturation: 2,
-  shadow: 1.5,
-  shadowSoftness: 3.8,
-  shadowOffset: 1.5,
-  shadowFlush: true,
+  shadow: 1,
+  shadowSoftness: 1,
+  shadowOffset: 1,
+  shadowFlush: false,
 };
 
 /**
