@@ -1,5 +1,13 @@
-import { FileUp } from "lucide-react";
+import { FileUp, RotateCcw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from "@/components/liquid-glass/glass-dialog";
 import { GlassToaster, toast } from "@/components/liquid-glass/glass-toast";
 import {
   type AppTheme,
@@ -38,14 +46,19 @@ import {
   sanitizeDosFileName,
 } from "@/lib/hidProtocol";
 import {
+  type PendingOperationRecord,
+  clearPendingOperation,
   deleteDevicePreview,
   deleteLibraryItem,
   getAllDevicePreviews,
   getAllLibraryItems,
+  getPendingOperation,
   makeDevicePreviewKey,
   putDevicePreview,
   putLibraryItem,
+  savePendingOperation,
 } from "@/lib/libraryDb";
+import { formatBytes } from "@/lib/format";
 import {
   decodeMediaBuffer,
   detectMediaType,
@@ -141,6 +154,7 @@ export function App() {
   const [deviceFiles, setDeviceFiles] = useState<DeviceFileEntry[]>([]);
   const [devicePreviews, setDevicePreviews] = useState<Record<string, DevicePreviewRecord>>({});
   const [optimizerTarget, setOptimizerTarget] = useState<FlashOptimizerTarget | null>(null);
+  const [pendingRecoveryOp, setPendingRecoveryOp] = useState<PendingOperationRecord | null>(null);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [transfer, setTransfer] = useState<TransferProgress | null>(null);
@@ -173,12 +187,17 @@ export function App() {
   // Maps SHA-256 contentHash -> library item name for instant deduplication
   const libraryHashMapRef = useRef<Map<string, string>>(new Map());
   const devicePreviewsRef = useRef<Record<string, DevicePreviewRecord>>({});
+  const pendingRecoveryOpRef = useRef<PendingOperationRecord | null>(null);
   const autoReconnectRef = useRef(autoReconnect);
   const manualDisconnectRef = useRef(false);
 
   useEffect(() => {
     devicePreviewsRef.current = devicePreviews;
   }, [devicePreviews]);
+
+  useEffect(() => {
+    pendingRecoveryOpRef.current = pendingRecoveryOp;
+  }, [pendingRecoveryOp]);
 
   useEffect(() => {
     autoReconnectRef.current = autoReconnect;
@@ -194,6 +213,9 @@ export function App() {
     (transfer.phase === "opening" ||
       transfer.phase === "transferring" ||
       transfer.phase === "closing");
+
+  const isOperationActive =
+    isTransferring || batchStatus !== null || decodingPercent !== null;
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -270,6 +292,16 @@ export function App() {
       })
       .catch(() => {});
 
+    // Check for any operation interrupted by an abrupt close / refresh on the previous session
+    void getPendingOperation()
+      .then((op) => {
+        if (op) {
+          pendingRecoveryOpRef.current = op;
+          setPendingRecoveryOp(op);
+        }
+      })
+      .catch(() => {});
+
     hidClient.onDisconnect(() => {
       setConnected(false);
       setDeviceName("");
@@ -282,14 +314,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!isTransferring) return;
+    if (!isOperationActive) return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
-      e.returnValue = "正在与键盘闪存通信，强行关闭可能导致文件损坏！";
+      e.returnValue = "当前正在执行键盘闪存或数据处理操作，强行关闭可能导致中断或文件不完整！";
     };
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
-  }, [isTransferring]);
+  }, [isOperationActive]);
 
   useEffect(() => {
     try {
@@ -477,7 +509,7 @@ export function App() {
         description: `屏幕规格：${info.screenSpec.width}×${info.screenSpec.height} (${info.screenSpec.magic})`,
       });
       const files = await refreshDeviceFiles(true);
-      if (autoScanCovers && files.length > 0) {
+      if (autoScanCovers && files.length > 0 && !pendingRecoveryOpRef.current) {
         autoScanQueueRef.current?.(files);
       }
     },
@@ -884,6 +916,11 @@ export function App() {
       const controller = new AbortController();
       abortRef.current = controller;
       let doneCount = 0;
+      await savePendingOperation({
+        kind: "scan_covers",
+        label: `批量扫描键盘闪存封面（待扫描 ${targets.length} 个文件）`,
+        startedAt: Date.now(),
+      }).catch(() => {});
       try {
         for (let i = 0; i < targets.length; i++) {
           const file = targets[i];
@@ -917,6 +954,7 @@ export function App() {
           toast.error("批量扫描失败", { description: msg });
         }
       } finally {
+        await clearPendingOperation().catch(() => {});
         abortRef.current = null;
         setTransfer(null);
         setBatchStatus(null);
@@ -938,10 +976,11 @@ export function App() {
   /**
    * Batch full animation load: reads all frames for every uncached flash file so all cards animate live!
    */
-  const handleLoadAllDeviceAnimations = async () => {
-    const targets = deviceFiles.filter((f) => {
+  const handleLoadAllDeviceAnimations = async (overrideFiles?: DeviceFileEntry[]) => {
+    const sourceList = overrideFiles ?? deviceFiles;
+    const targets = sourceList.filter((f) => {
       if (f.isSystem) return false;
-      const existing = devicePreviews[makeDevicePreviewKey(f.name, f.size)];
+      const existing = devicePreviewsRef.current[makeDevicePreviewKey(f.name, f.size)];
       return !existing?.isFullAnim;
     });
     if (targets.length === 0) {
@@ -952,6 +991,11 @@ export function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     let doneCount = 0;
+    await savePendingOperation({
+      kind: "load_all_anims",
+      label: `批量加载全部闪存动图（剩余 ${targets.length} 个文件）`,
+      startedAt: Date.now(),
+    }).catch(() => {});
     try {
       for (let i = 0; i < targets.length; i++) {
         const file = targets[i];
@@ -983,6 +1027,7 @@ export function App() {
         toast.error("加载全部动图失败", { description: msg });
       }
     } finally {
+      await clearPendingOperation().catch(() => {});
       abortRef.current = null;
       setTransfer(null);
       setBatchStatus(null);
@@ -993,8 +1038,9 @@ export function App() {
    * 1-click backup of all keyboard flash animations into Local Library with SHA-256 hash deduplication.
    * Reuses already-cached full binaries without redundant HID reads!
    */
-  const handleSyncAllDeviceToLibrary = async () => {
-    const targets = deviceFiles.filter((f) => !f.isSystem);
+  const handleSyncAllDeviceToLibrary = async (overrideFiles?: DeviceFileEntry[]) => {
+    const sourceList = overrideFiles ?? deviceFiles;
+    const targets = sourceList.filter((f) => !f.isSystem);
     if (targets.length === 0) {
       toast.info("键盘闪存中没有可备份的动画文件");
       return;
@@ -1004,12 +1050,17 @@ export function App() {
     abortRef.current = controller;
     let addedCount = 0;
     let dupCount = 0;
+    await savePendingOperation({
+      kind: "sync_library",
+      label: `闪存动画批量转存到本地收藏库（共 ${targets.length} 个文件）`,
+      startedAt: Date.now(),
+    }).catch(() => {});
 
     try {
       for (let i = 0; i < targets.length; i++) {
         const file = targets[i];
         const key = makeDevicePreviewKey(file.name, file.size);
-        const existing = devicePreviews[key];
+        const existing = devicePreviewsRef.current[key];
 
         if (existing?.isFullAnim && existing.rawBytes.length > 0) {
           const res = await archiveItemWithHashDedup(
@@ -1070,6 +1121,7 @@ export function App() {
         toast.error("同步到本地库失败", { description: msg });
       }
     } finally {
+      await clearPendingOperation().catch(() => {});
       abortRef.current = null;
       setTransfer(null);
       setBatchStatus(null);
@@ -1363,6 +1415,15 @@ export function App() {
         retries: 0,
         message: `正在清理旧文件 ${file.name}...`,
       });
+      await savePendingOperation({
+        kind: "replace_optimize",
+        label: `优化替换写入键盘闪存 · ${file.name}`,
+        fileName: file.name,
+        totalBytes: optimizedBinary.length,
+        binary: optimizedBinary,
+        startedAt: Date.now(),
+      }).catch(() => {});
+
       await hidClient.deleteFile(file.index);
       await deleteDevicePreview(oldKey).catch(() => {});
       setDevicePreviews((prev) => {
@@ -1404,6 +1465,7 @@ export function App() {
       }
       await refreshDeviceFiles(true);
     } finally {
+      await clearPendingOperation().catch(() => {});
       abortRef.current = null;
       setTransfer(null);
     }
@@ -1442,6 +1504,14 @@ export function App() {
     const controller = new AbortController();
     abortRef.current = controller;
     let refreshedFiles: DeviceFileEntry[] = [];
+    await savePendingOperation({
+      kind: "upload",
+      label: `写入键盘闪存 · ${safeName}`,
+      fileName: safeName,
+      totalBytes: activeCompiled.binary.length,
+      binary: activeCompiled.binary,
+      startedAt: Date.now(),
+    }).catch(() => {});
     try {
       await hidClient.uploadFile(safeName, activeCompiled.binary, {
         refreshDisplay: true,
@@ -1476,6 +1546,7 @@ export function App() {
       }
       throw err;
     } finally {
+      await clearPendingOperation().catch(() => {});
       abortRef.current = null;
       setTransfer(null);
     }
@@ -1483,6 +1554,83 @@ export function App() {
     // Auto-scan any remaining uncached files on the flash after upload finishes
     if (refreshedFiles.length > 0) {
       void scanDeviceCovers(refreshedFiles, true);
+    }
+  };
+
+  const handleDismissPendingOperation = async () => {
+    pendingRecoveryOpRef.current = null;
+    setPendingRecoveryOp(null);
+    await clearPendingOperation().catch(() => {});
+  };
+
+  const handleResumePendingOperation = async (op: PendingOperationRecord) => {
+    pendingRecoveryOpRef.current = null;
+    setPendingRecoveryOp(null);
+
+    if (!hidClient.isConnected) {
+      const ok = await handleConnect(false);
+      if (!ok) {
+        // Keep recovery record if user cancelled device picker so they can try again
+        pendingRecoveryOpRef.current = op;
+        setPendingRecoveryOp(op);
+        return;
+      }
+    }
+
+    const latestFiles = await refreshDeviceFiles(true);
+
+    if ((op.kind === "upload" || op.kind === "replace_optimize") && op.binary && op.fileName) {
+      const safeName = sanitizeDosFileName(op.fileName);
+      const controller = new AbortController();
+      abortRef.current = controller;
+      try {
+        // If a partial/stale file with the same name exists on flash, delete it cleanly before re-writing
+        const stale = latestFiles.find((f) => f.name.toUpperCase() === safeName.toUpperCase());
+        if (stale) {
+          await hidClient.deleteFile(stale.index).catch(() => {});
+        }
+        await hidClient.uploadFile(safeName, op.binary, {
+          refreshDisplay: true,
+          onProgress: (p) => {
+            setTransfer({ ...p, message: `正在恢复写入 ${safeName}...` });
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          signal: controller.signal,
+        });
+        const dotIdx = safeName.lastIndexOf(".");
+        await cacheDeviceBytes(
+          {
+            index: latestFiles.length,
+            name: safeName,
+            size: op.binary.length,
+            ext: dotIdx !== -1 ? safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
+            isSystem: false,
+          },
+          op.binary,
+          true,
+        ).catch(() => {});
+        toast.success(`已成功恢复并写入：${safeName}`);
+        await refreshDeviceFiles(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "ABORTED") toast.warning("已中止恢复写入");
+        else toast.error("恢复写入失败", { description: msg });
+      } finally {
+        await clearPendingOperation().catch(() => {});
+        abortRef.current = null;
+        setTransfer(null);
+      }
+      return;
+    }
+
+    await clearPendingOperation().catch(() => {});
+    setActiveView("vault");
+    if (op.kind === "scan_covers") {
+      void scanDeviceCovers(latestFiles, false);
+    } else if (op.kind === "load_all_anims") {
+      void handleLoadAllDeviceAnimations(latestFiles);
+    } else if (op.kind === "sync_library") {
+      void handleSyncAllDeviceToLibrary(latestFiles);
     }
   };
 
@@ -1830,6 +1978,64 @@ export function App() {
         onClose={() => setOptimizerTarget(null)}
         onConfirmReplace={handleConfirmReplaceOptimized}
       />
+
+      {/* Interrupted Operation Recovery Dialog */}
+      <GlassDialog
+        alert
+        open={pendingRecoveryOp !== null}
+        onOpenChange={(open) => {
+          if (!open && pendingRecoveryOpRef.current) {
+            void handleDismissPendingOperation();
+          }
+        }}
+      >
+        <GlassDialogContent tint={0.94} className="w-[min(27rem,calc(100vw-2rem))] p-5">
+          <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-950 dark:text-white">
+            <RotateCcw className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <span>检测到上次未完成的操作</span>
+          </GlassDialogTitle>
+          <GlassDialogDescription className="mt-2 space-y-1.5 text-xs font-normal leading-relaxed text-neutral-600 dark:text-neutral-300">
+            <p className="font-medium text-neutral-900 dark:text-white">
+              {pendingRecoveryOp?.label}
+              {pendingRecoveryOp?.totalBytes
+                ? `（${formatBytes(pendingRecoveryOp.totalBytes)}）`
+                : ""}
+            </p>
+            <p>
+              上次中断时间：
+              {pendingRecoveryOp
+                ? new Date(pendingRecoveryOp.startedAt).toLocaleString("zh-CN", {
+                    hour12: false,
+                  })
+                : ""}
+            </p>
+            <p>
+              {pendingRecoveryOp?.binary
+                ? "待写入的 .CRS 数据已安全保留在本地，可一键重新连接并继续写入，避免键盘闪存残缺。"
+                : "已完成的缓存进度已保留，恢复执行将自动跳过已完成项目并继续剩余任务。"}
+            </p>
+          </GlassDialogDescription>
+          <GlassDialogFooter>
+            <GlassDialogClose
+              variant="quiet"
+              onClick={() => void handleDismissPendingOperation()}
+              className="!h-9 !text-xs !font-normal"
+            >
+              忽略并清除
+            </GlassDialogClose>
+            <GlassDialogClose
+              variant="solid"
+              onClick={() => {
+                const op = pendingRecoveryOpRef.current;
+                if (op) void handleResumePendingOperation(op);
+              }}
+              className="!h-9 !bg-blue-600 !text-xs !font-medium !text-white hover:!bg-blue-500"
+            >
+              立即恢复执行
+            </GlassDialogClose>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
 
       {/* Official WebGL2 Liquid Glass Toaster */}
       <GlassToaster

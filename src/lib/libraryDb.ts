@@ -3,7 +3,25 @@ import type { LibraryItem } from "../types/screen";
 const DB_NAME = "MatrixScreenStudioDB";
 const STORE_NAME = "animations";
 const PREVIEW_STORE = "devicePreviews";
-const DB_VERSION = 2;
+const PENDING_OP_STORE = "pendingOps";
+const DB_VERSION = 3;
+
+export type PendingOpKind =
+  | "upload"
+  | "replace_optimize"
+  | "scan_covers"
+  | "load_all_anims"
+  | "sync_library";
+
+export interface PendingOperationRecord {
+  id: "active";
+  kind: PendingOpKind;
+  label: string;
+  fileName?: string;
+  totalBytes?: number;
+  binary?: Uint8Array;
+  startedAt: number;
+}
 
 export interface CachedDevicePreview {
   key: string; // `${name}_${size}`
@@ -32,6 +50,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(PREVIEW_STORE)) {
         db.createObjectStore(PREVIEW_STORE, { keyPath: "key" });
+      }
+      if (!db.objectStoreNames.contains(PENDING_OP_STORE)) {
+        db.createObjectStore(PENDING_OP_STORE, { keyPath: "id" });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -123,5 +144,50 @@ export async function deleteDevicePreview(key: string): Promise<void> {
     tx.objectStore(PREVIEW_STORE).delete(key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error("删除设备缓存失败"));
+  });
+}
+
+export async function savePendingOperation(op: Omit<PendingOperationRecord, "id">): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PENDING_OP_STORE, "readwrite");
+    tx.objectStore(PENDING_OP_STORE).put({ ...op, id: "active" });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("保存中断恢复点失败"));
+  });
+}
+
+export async function getPendingOperation(): Promise<PendingOperationRecord | null> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PENDING_OP_STORE, "readonly");
+    const req = tx.objectStore(PENDING_OP_STORE).get("active");
+    req.onsuccess = () => {
+      const rec = req.result as PendingOperationRecord | undefined;
+      if (!rec) {
+        resolve(null);
+        return;
+      }
+      resolve({
+        ...rec,
+        binary:
+          rec.binary instanceof Uint8Array
+            ? rec.binary
+            : rec.binary
+              ? new Uint8Array(rec.binary)
+              : undefined,
+      });
+    };
+    req.onerror = () => reject(req.error ?? new Error("读取恢复点失败"));
+  });
+}
+
+export async function clearPendingOperation(): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(PENDING_OP_STORE, "readwrite");
+    tx.objectStore(PENDING_OP_STORE).delete("active");
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("清理恢复点失败"));
   });
 }
