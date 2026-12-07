@@ -172,8 +172,13 @@ export function App() {
   const hiddenFileInputRef = useRef<HTMLInputElement | null>(null);
   // Maps SHA-256 contentHash -> library item name for instant deduplication
   const libraryHashMapRef = useRef<Map<string, string>>(new Map());
+  const devicePreviewsRef = useRef<Record<string, DevicePreviewRecord>>({});
   const autoReconnectRef = useRef(autoReconnect);
   const manualDisconnectRef = useRef(false);
+
+  useEffect(() => {
+    devicePreviewsRef.current = devicePreviews;
+  }, [devicePreviews]);
 
   useEffect(() => {
     autoReconnectRef.current = autoReconnect;
@@ -428,8 +433,8 @@ export function App() {
 
   const activeCompiled = sourceFrames.length > 0 ? compiled : null;
 
-  const refreshDeviceFiles = useCallback(async (silent = false) => {
-    if (!hidClient.isConnected) return;
+  const refreshDeviceFiles = useCallback(async (silent = false): Promise<DeviceFileEntry[]> => {
+    if (!hidClient.isConnected) return [];
     setLoadingFiles(true);
     try {
       const files = await hidClient.listFiles();
@@ -437,19 +442,23 @@ export function App() {
       if (!silent) {
         toast.success(`已刷新键盘闪存（${files.length} 个文件）`);
       }
+      return files;
     } catch (err) {
       if (!silent) {
         toast.error("读取文件列表失败", {
           description: err instanceof Error ? err.message : String(err),
         });
       }
+      return [];
     } finally {
       setLoadingFiles(false);
     }
   }, []);
 
+  const autoScanQueueRef = useRef<((files: DeviceFileEntry[]) => void) | null>(null);
+
   const applyConnectedDevice = useCallback(
-    async (info: ConnectedDeviceInfo, isAuto: boolean) => {
+    async (info: ConnectedDeviceInfo, isAuto: boolean, autoScanCovers = true) => {
       manualDisconnectRef.current = false;
       setConnected(true);
       setDeviceName(info.productName);
@@ -467,7 +476,10 @@ export function App() {
       toast.success(isAuto ? `已自动连回上次设备：${info.productName}` : `已连接 ${info.productName}`, {
         description: `屏幕规格：${info.screenSpec.width}×${info.screenSpec.height} (${info.screenSpec.magic})`,
       });
-      await refreshDeviceFiles(true);
+      const files = await refreshDeviceFiles(true);
+      if (autoScanCovers && files.length > 0) {
+        autoScanQueueRef.current?.(files);
+      }
     },
     [refreshDeviceFiles],
   );
@@ -508,10 +520,10 @@ export function App() {
     };
   }, [applyConnectedDevice]);
 
-  const handleConnect = async (): Promise<boolean> => {
+  const handleConnect = async (autoScanCovers = true): Promise<boolean> => {
     try {
       const info = await hidClient.connect();
-      await applyConnectedDevice(info, false);
+      await applyConnectedDevice(info, false, autoScanCovers);
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -852,57 +864,75 @@ export function App() {
   );
 
   /**
-   * Batch ultra-fast cover scan: reads ONLY 20B header + Frame 0 (~32KB) per file!
+   * Batch ultra-fast cover scan: reads ONLY 20B header + Frame 0 (~32KB) per uncached file!
    */
-  const handleScanAllDeviceCovers = async () => {
-    const targets = deviceFiles.filter((f) => {
-      if (f.isSystem) return false;
-      const existing = devicePreviews[makeDevicePreviewKey(f.name, f.size)];
-      return !existing?.thumbnail;
-    });
-    if (targets.length === 0) {
-      toast.info("全部闪存文件封面已加载完毕");
-      return;
-    }
-
-    const controller = new AbortController();
-    abortRef.current = controller;
-    let doneCount = 0;
-    try {
-      for (let i = 0; i < targets.length; i++) {
-        const file = targets[i];
-        setBatchStatus(`扫描封面 ${i + 1}/${targets.length} · ${file.name}`);
-        const { bytes, isFullFile } = await hidClient.readFileFirstFrame(
-          file,
-          (p) => {
-            setTransfer({
-              ...p,
-              message: `扫描封面 (${i + 1}/${targets.length}) ${file.name}`,
-            });
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-          },
-          controller.signal,
-        );
-        try {
-          await cacheDeviceBytes(file, bytes, isFullFile);
-          doneCount++;
-        } catch {
-          // Skip non-ANIM binary files gracefully
+  const scanDeviceCovers = useCallback(
+    async (fileList: DeviceFileEntry[], silentIfAllCached = false) => {
+      if (!hidClient.isConnected || hidClient.isBusy) return;
+      const targets = fileList.filter((f) => {
+        if (f.isSystem) return false;
+        const existing = devicePreviewsRef.current[makeDevicePreviewKey(f.name, f.size)];
+        return !existing?.thumbnail;
+      });
+      if (targets.length === 0) {
+        if (!silentIfAllCached) {
+          toast.info("全部闪存文件封面已加载完毕");
         }
+        return;
       }
-      toast.success(`已完成 ${doneCount} 个闪存封面扫描`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") {
-        toast.info(`已中止扫描（已缓存 ${doneCount} 个封面）`);
-      } else {
-        toast.error("批量扫描失败", { description: msg });
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      let doneCount = 0;
+      try {
+        for (let i = 0; i < targets.length; i++) {
+          const file = targets[i];
+          setBatchStatus(`自动扫描封面 ${i + 1}/${targets.length} · ${file.name}`);
+          const { bytes, isFullFile } = await hidClient.readFileFirstFrame(
+            file,
+            (p) => {
+              setTransfer({
+                ...p,
+                message: `扫描封面 (${i + 1}/${targets.length}) ${file.name}`,
+              });
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          try {
+            await cacheDeviceBytes(file, bytes, isFullFile);
+            doneCount++;
+          } catch {
+            // Skip non-ANIM binary files gracefully
+          }
+        }
+        if (doneCount > 0) {
+          toast.success(`已完成 ${doneCount} 个闪存封面扫描`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "ABORTED") {
+          toast.info(`已中止扫描（已缓存 ${doneCount} 个封面）`);
+        } else {
+          toast.error("批量扫描失败", { description: msg });
+        }
+      } finally {
+        abortRef.current = null;
+        setTransfer(null);
+        setBatchStatus(null);
       }
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-      setBatchStatus(null);
-    }
+    },
+    [cacheDeviceBytes],
+  );
+
+  useEffect(() => {
+    autoScanQueueRef.current = (files) => {
+      void scanDeviceCovers(files, true);
+    };
+  }, [scanDeviceCovers]);
+
+  const handleScanAllDeviceCovers = async () => {
+    await scanDeviceCovers(deviceFiles, false);
   };
 
   /**
@@ -1400,7 +1430,8 @@ export function App() {
 
   const handleUploadOrConnect = async () => {
     if (!connected) {
-      const ok = await handleConnect();
+      // Connect without starting cover scan first so HID bus goes straight to upload
+      const ok = await handleConnect(false);
       if (!ok) throw new Error("未选择设备");
     }
     if (!activeCompiled) throw new Error("无待写入动画");
@@ -1410,6 +1441,7 @@ export function App() {
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let refreshedFiles: DeviceFileEntry[] = [];
     try {
       await hidClient.uploadFile(safeName, activeCompiled.binary, {
         refreshDisplay: true,
@@ -1420,10 +1452,21 @@ export function App() {
         signal: controller.signal,
       });
 
+      // Immediately cache the uploaded binary (0ms HID wait) so it shows live animation right away!
+      const dotIdx = safeName.lastIndexOf(".");
+      const uploadedEntry: DeviceFileEntry = {
+        index: deviceFiles.length,
+        name: safeName,
+        size: activeCompiled.binary.length,
+        ext: dotIdx !== -1 ? safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
+        isSystem: false,
+      };
+      await cacheDeviceBytes(uploadedEntry, activeCompiled.binary, true).catch(() => {});
+
       toast.success(`写入成功：${safeName}`, {
-        description: "已写入键盘闪存（部分型号需重插 USB 或切换屏幕生效）",
+        description: "已写入键盘闪存并同步缓存动图预览",
       });
-      await refreshDeviceFiles(true);
+      refreshedFiles = await refreshDeviceFiles(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg === "ABORTED") {
@@ -1435,6 +1478,11 @@ export function App() {
     } finally {
       abortRef.current = null;
       setTransfer(null);
+    }
+
+    // Auto-scan any remaining uncached files on the flash after upload finishes
+    if (refreshedFiles.length > 0) {
+      void scanDeviceCovers(refreshedFiles, true);
     }
   };
 
@@ -1717,7 +1765,12 @@ export function App() {
             onConnect={async () => {
               await handleConnect();
             }}
-            onRefreshDeviceFiles={() => refreshDeviceFiles(false)}
+            onRefreshDeviceFiles={async () => {
+              const files = await refreshDeviceFiles(false);
+              if (files.length > 0) {
+                void scanDeviceCovers(files, true);
+              }
+            }}
             onScanAllDeviceCovers={handleScanAllDeviceCovers}
             onLoadAllDeviceAnimations={handleLoadAllDeviceAnimations}
             onSyncAllDeviceToLibrary={handleSyncAllDeviceToLibrary}
