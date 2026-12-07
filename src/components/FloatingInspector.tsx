@@ -112,21 +112,9 @@ export function FloatingInspector({
         <div className="space-y-3 py-4">
           <div className="space-y-1">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 whitespace-nowrap">
-                <span className="text-[11px] font-medium tracking-wide text-neutral-500 dark:text-neutral-400">
-                  压缩与提速
-                </span>
-                {stats?.usedWasm && (
-                  <AppTooltip
-                    content="Rust WebAssembly 后台 Worker 4 阶段加速引擎：自动循环去重 + 抗噪分块感知合并 + O(N) 累积失真关键帧求解"
-                    side="top"
-                  >
-                    <span className="rounded bg-emerald-600/15 px-1 py-0.5 font-mono text-[9px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                      WASM
-                    </span>
-                  </AppTooltip>
-                )}
-              </div>
+              <span className="text-[11px] font-medium tracking-wide whitespace-nowrap text-neutral-500 dark:text-neutral-400">
+                压缩与提速
+              </span>
 
               {stats && savedPercent > 0 ? (
                 <span className="shrink-0 rounded-full bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium whitespace-nowrap text-emerald-700 tabular-nums dark:bg-emerald-500/20 dark:text-emerald-300">

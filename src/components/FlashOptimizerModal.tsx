@@ -7,13 +7,11 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { GlassTabs } from "@/components/liquid-glass";
-import { RangeSlider } from "@/components/liquid-glass/controls/RangeSlider";
 import {
   GlassDialog,
   GlassDialogClose,
   GlassDialogContent,
   GlassDialogDescription,
-  GlassDialogFooter,
   GlassDialogTitle,
 } from "@/components/liquid-glass/glass-dialog";
 import { AppTooltip } from "@/components/ui/AppTooltip";
@@ -29,6 +27,61 @@ import { formatBytes, formatEta } from "@/lib/format";
 import { optimizerWorker } from "@/lib/optimizerWorkerClient";
 import type { DecodedFrame, DeviceFileEntry, ScreenMagic } from "@/types/screen";
 import type { AppTheme } from "./FloatingHeader";
+
+/** Crisp Apple-style range slider that renders reliably inside HTML Top-Layer dialogs. */
+function ModalSlider({
+  label,
+  meta,
+  min,
+  max,
+  step,
+  value,
+  color,
+  onChange,
+}: {
+  label: string;
+  meta: string;
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  color: string;
+  onChange: (value: number) => void;
+}) {
+  const pct = max > min ? Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100)) : 0;
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2 text-[11px] leading-none">
+        <span className="font-normal text-neutral-700 dark:text-neutral-200">{label}</span>
+        <span className="font-mono text-neutral-500 tabular-nums dark:text-neutral-400">
+          {meta}
+        </span>
+      </div>
+      <div className="relative flex h-5 items-center">
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.12] dark:bg-white/[0.14]">
+          <div
+            className="h-full rounded-full"
+            style={{ width: `${pct}%`, backgroundColor: color }}
+          />
+        </div>
+        <div
+          className="pointer-events-none absolute top-1/2 h-4 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full border border-black/10 bg-white shadow-[0_1px_4px_rgba(0,0,0,0.22)] dark:border-white/15"
+          style={{ left: `${pct}%` }}
+        />
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          aria-label={label}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+        />
+      </div>
+    </div>
+  );
+}
 
 function SyncCanvasPlayer({
   frames,
@@ -129,12 +182,11 @@ interface FlashOptimizerBodyProps {
 }
 
 function FlashOptimizerBody({
-  theme,
   target,
   measuredSpeedBps,
   isBusy,
   onConfirmReplace,
-}: FlashOptimizerBodyProps) {
+}: Omit<FlashOptimizerBodyProps, "theme">) {
   const frameCount = target.frames.length;
   const [playing, setPlaying] = useState(true);
   const [options, setOptions] = useState<FlashOptimizeOptions>(() =>
@@ -281,20 +333,13 @@ function FlashOptimizerBody({
     <>
       {/* Header */}
       <div className="flex items-start justify-between gap-3">
-        <div>
+        <div className="min-w-0">
           <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-900 dark:text-white">
-            <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-            <span>闪存动画智能瘦身 · {target.file.name}</span>
-            {result.usedWasm && (
-              <AppTooltip content="Rust WebAssembly 4 阶段优化内核实时加速" side="top">
-                <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
-                  WASM
-                </span>
-              </AppTooltip>
-            )}
+            <Sparkles className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            <span className="truncate">闪存动画智能瘦身 · {target.file.name}</span>
           </GlassDialogTitle>
           <GlassDialogDescription className="mt-1 text-xs font-normal text-neutral-500 dark:text-neutral-400">
-            自动循环周期裁剪 + 抗噪分块感知合并 + 累积失真关键帧求解，实时对比后先删旧再原名写入。
+            实时对比压缩前后效果，确认后先删旧再原名写入键盘闪存。
             {result.loopTrimmedCount > 0 && `（已无损裁掉重复循环 ${result.loopTrimmedCount} 帧）`}
           </GlassDialogDescription>
         </div>
@@ -303,7 +348,7 @@ function FlashOptimizerBody({
           <button
             type="button"
             onClick={() => setPlaying((p) => !p)}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-black/10 bg-white text-neutral-700 transition-colors hover:bg-neutral-100 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-black/10 bg-white text-neutral-700 transition-colors hover:bg-neutral-100 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200"
           >
             {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
           </button>
@@ -367,13 +412,14 @@ function FlashOptimizerBody({
         </div>
       </div>
 
-      {/* Real-Time Algorithm Tuning Surface (Silver-mist so white sliders pop!) */}
-      <div className="mt-4 space-y-3 rounded-2xl bg-[#eceef2] p-3.5 dark:bg-[#1e2028]">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* Clean Structured 3-Row Algorithm Tuning Panel */}
+      <div className="mt-4 divide-y divide-black/[0.06] rounded-2xl bg-[#eceef2] px-4 py-1 dark:divide-white/[0.07] dark:bg-[#1e2028]">
+        {/* Row 1: Quick Presets & Target File Size */}
+        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
           <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
             一键瘦身 / 目标体积
           </span>
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-2">
             <GlassTabs
               aria-label="优化档位"
               size="sm"
@@ -410,11 +456,11 @@ function FlashOptimizerBody({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-x-5 gap-y-2.5 sm:grid-cols-2">
-          <RangeSlider
-            theme={theme}
-            size="sm"
-            label={`感知相似合并阈值 (${options.similarityThreshold.toFixed(1)}% · 合并 ${result.mergedSimilarCount} 帧)`}
+        {/* Row 2: Dual Crisp Sliders */}
+        <div className="grid grid-cols-1 gap-x-6 gap-y-3 py-3.5 sm:grid-cols-2">
+          <ModalSlider
+            label="感知相似合并阈值"
+            meta={`${options.similarityThreshold.toFixed(1)}% · 合并 ${result.mergedSimilarCount} 帧`}
             min={0}
             max={10}
             step={0.5}
@@ -422,28 +468,26 @@ function FlashOptimizerBody({
             onChange={(v) =>
               setOptions((s) => ({ ...s, similarityThreshold: Number(v.toFixed(1)) }))
             }
-            showValue={false}
             color="#10b981"
           />
 
-          <RangeSlider
-            theme={theme}
-            size="sm"
-            label={`运动关键帧上限 (${options.maxFrames} 帧 · 精简 ${result.motionPrunedCount} 帧)`}
+          <ModalSlider
+            label="运动关键帧上限"
+            meta={`${options.maxFrames} 帧 · 精简 ${result.motionPrunedCount} 帧`}
             min={Math.min(2, frameCount)}
             max={Math.max(2, frameCount)}
             step={1}
             value={Math.min(frameCount, options.maxFrames)}
             onChange={(v) => setOptions((s) => ({ ...s, maxFrames: Math.round(v) }))}
-            showValue={false}
             color="#2563eb"
           />
         </div>
 
-        <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
-          <div className="space-y-1">
-            <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
-              帧率上限 ({result.effectiveFps.toFixed(1)} FPS)
+        {/* Row 3: FPS Cap + Trim Range with clear spacing */}
+        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 py-3">
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11px] font-normal text-neutral-500 dark:text-neutral-400">
+              帧率上限 · {result.effectiveFps.toFixed(1)} FPS
             </span>
             <GlassTabs
               aria-label="目标帧率"
@@ -462,8 +506,9 @@ function FlashOptimizerBody({
           </div>
 
           {frameCount > 2 && (
-            <div className="flex items-end gap-2">
+            <div className="flex items-end gap-2.5">
               <NumberField
+                inPopover
                 label="起始帧"
                 min={1}
                 max={Math.max(1, options.trimEnd)}
@@ -471,9 +516,10 @@ function FlashOptimizerBody({
                 onChange={(v) =>
                   setOptions((s) => ({ ...s, trimStart: Math.max(0, v - 1) }))
                 }
-                className="w-24"
+                className="w-[104px]"
               />
               <NumberField
+                inPopover
                 label="结束帧"
                 min={Math.min(frameCount, options.trimStart + 2)}
                 max={frameCount}
@@ -481,15 +527,15 @@ function FlashOptimizerBody({
                 onChange={(v) =>
                   setOptions((s) => ({ ...s, trimEnd: Math.min(frameCount - 1, v - 1) }))
                 }
-                className="w-24"
+                className="w-[104px]"
               />
             </div>
           )}
         </div>
       </div>
 
-      {/* Footer Actions */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+      {/* Single-Row Footer Actions: Export on left, Cancel + Confirm side-by-side on right */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
         <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
           <button
             type="button"
@@ -503,8 +549,11 @@ function FlashOptimizerBody({
           </button>
         </AppTooltip>
 
-        <GlassDialogFooter className="!mx-0 !mt-0 flex-1 justify-end sm:max-w-[300px]">
-          <GlassDialogClose variant="quiet" className="!h-9 !text-xs !font-normal">
+        <div className="flex items-center gap-2">
+          <GlassDialogClose
+            variant="quiet"
+            className="!h-9 !w-auto !px-4 !text-xs !font-normal"
+          >
             取消
           </GlassDialogClose>
           <GlassDialogClose
@@ -513,18 +562,17 @@ function FlashOptimizerBody({
             onClick={() => {
               void onConfirmReplace(target.file, result.binary, result.frames);
             }}
-            className="!h-9 !bg-blue-600 !text-xs !font-medium !text-white hover:!bg-blue-500"
+            className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500"
           >
             替换写入键盘 ({formatBytes(result.optimizedBytes)})
           </GlassDialogClose>
-        </GlassDialogFooter>
+        </div>
       </div>
     </>
   );
 }
 
 export function FlashOptimizerModal({
-  theme,
   target,
   measuredSpeedBps,
   isBusy,
@@ -542,12 +590,11 @@ export function FlashOptimizerModal({
     >
       <GlassDialogContent
         tint={0.96}
-        className="w-[min(44rem,calc(100vw-2rem))] p-5"
+        className="w-[min(45rem,calc(100vw-2rem))] p-5"
       >
         {target && (
           <FlashOptimizerBody
             key={targetKey}
-            theme={theme}
             target={target}
             measuredSpeedBps={measuredSpeedBps}
             isBusy={isBusy}
