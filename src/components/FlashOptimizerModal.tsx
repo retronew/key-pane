@@ -150,6 +150,7 @@ interface FlashOptimizerModalProps {
   target: FlashOptimizerTarget | null;
   measuredSpeedBps: number;
   isBusy: boolean;
+  remainingFlashBytes: number | null;
   onClose: () => void;
   onConfirmReplace: (
     file: DeviceFileEntry,
@@ -176,6 +177,7 @@ interface FlashOptimizerBodyProps {
   target: FlashOptimizerTarget;
   measuredSpeedBps: number;
   isBusy: boolean;
+  remainingFlashBytes: number | null;
   onConfirmReplace: (
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
@@ -187,6 +189,7 @@ function FlashOptimizerBody({
   target,
   measuredSpeedBps,
   isBusy,
+  remainingFlashBytes,
   onConfirmReplace,
 }: Omit<FlashOptimizerBodyProps, "theme">) {
   const frameCount = target.frames.length;
@@ -331,6 +334,14 @@ function FlashOptimizerBody({
 
   const isUploadMode = target.mode === "upload";
   if (!result) return null;
+
+  const projectedDelta = isUploadMode
+    ? result.optimizedBytes
+    : result.optimizedBytes - target.file.size;
+  const flashOverflowBytes =
+    remainingFlashBytes !== null && projectedDelta > remainingFlashBytes
+      ? projectedDelta - Math.max(0, remainingFlashBytes)
+      : 0;
 
   return (
     <>
@@ -544,6 +555,15 @@ function FlashOptimizerBody({
       </div>
 
       {/* Single-Row Footer Actions: Export on left, Cancel + Confirm side-by-side on right */}
+      {flashOverflowBytes > 0 && (
+        <div className="mt-3 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-[11px] text-red-700 dark:border-red-400/30 dark:text-red-300">
+          预计超出键盘剩余闪存空间{" "}
+          <span className="font-mono font-medium tabular-nums">
+            {formatBytes(flashOverflowBytes)}
+          </span>
+          （当前剩余 {formatBytes(Math.max(0, remainingFlashBytes ?? 0))}），建议调低关键帧数或先清理闪存。
+        </div>
+      )}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
         <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
           <button
@@ -590,6 +610,7 @@ export function FlashOptimizerModal({
   target,
   measuredSpeedBps,
   isBusy,
+  remainingFlashBytes,
   onClose,
   onConfirmReplace,
 }: FlashOptimizerModalProps) {
@@ -612,6 +633,7 @@ export function FlashOptimizerModal({
             target={target}
             measuredSpeedBps={measuredSpeedBps}
             isBusy={isBusy}
+            remainingFlashBytes={remainingFlashBytes}
             onConfirmReplace={onConfirmReplace}
           />
         )}

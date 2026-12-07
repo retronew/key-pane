@@ -38,6 +38,8 @@ interface FloatingInspectorProps {
   rawFrameCount: number;
   targetFileName: string;
   uploadResetKey: number;
+  flashCapacityBytes: number | null;
+  remainingFlashBytes: number | null;
   onChangeFileName: (name: string) => void;
   onRegenerateFileName: () => void;
   onUpdateSettings: (patch: Partial<EditSettings>) => void;
@@ -61,6 +63,8 @@ export function FloatingInspector({
   rawFrameCount,
   targetFileName,
   uploadResetKey,
+  flashCapacityBytes,
+  remainingFlashBytes,
   onChangeFileName,
   onRegenerateFileName,
   onUpdateSettings,
@@ -451,6 +455,24 @@ export function FloatingInspector({
               />
             </AppTooltip>
           </div>
+
+          {connected &&
+            flashCapacityBytes !== null &&
+            remainingFlashBytes !== null &&
+            stats &&
+            stats.totalBytes > remainingFlashBytes && (
+              <div className="rounded-xl border border-red-500/25 bg-red-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-red-700 dark:border-red-400/30 dark:text-red-300">
+                预计超出键盘剩余空间{" "}
+                <span className="font-mono font-medium tabular-nums">
+                  {formatBytes(stats.totalBytes - Math.max(0, remainingFlashBytes))}
+                </span>
+                （当前仅剩{" "}
+                <span className="font-mono tabular-nums">
+                  {formatBytes(Math.max(0, remainingFlashBytes))}
+                </span>
+                ），建议先裁剪/瘦身或在闪存页清理旧文件。
+              </div>
+            )}
         </div>
       </div>
 

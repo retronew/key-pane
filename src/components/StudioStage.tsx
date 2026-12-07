@@ -794,7 +794,7 @@ export function StudioStage({
             <FileUp className="h-5 w-5" strokeWidth={1.6} />
           </div>
           <h2 className="mt-4 text-base font-medium tracking-tight text-neutral-900 text-balance dark:text-white">
-            拖入动画、图片或短视频
+            拖入动画、图片或短视频，或 Ctrl+V 直接粘贴
           </h2>
           <p className="mt-1.5 text-xs text-neutral-500 dark:text-neutral-400">
             支持 GIF · MP4 / WebM · PNG / JPG · .CRS · .MXA / .MXAL

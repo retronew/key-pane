@@ -83,6 +83,8 @@ interface InternalQueuedTask {
   id: string;
   label: string;
   dedupeKey?: string;
+  /** Projected net change in keyboard flash bytes while this task is active or queued */
+  reservedBytes?: number;
   run: () => Promise<void>;
 }
 
@@ -91,6 +93,40 @@ const EMPTY_FRAMES: DecodedFrame[] = [];
 const STORAGE_LAST_DEVICE = "matrix-studio:last-device";
 const STORAGE_AUTO_RECONNECT = "matrix-studio:auto-reconnect";
 const STORAGE_MEASURED_BPS = "matrix-studio:measured-bps";
+const STORAGE_FLASH_CAPACITY_MAP = "keypane:flash-capacity-map";
+const DEFAULT_FLASH_CAPACITY_MB = 15;
+
+function loadFlashCapacityMap(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_FLASH_CAPACITY_MAP);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 512) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveFlashCapacityMap(map: Record<string, number>) {
+  try {
+    localStorage.setItem(STORAGE_FLASH_CAPACITY_MAP, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function makeDeviceCapacityKey(vendorId?: number, productId?: number): string {
+  if (typeof vendorId === "number" && typeof productId === "number") {
+    return `${vendorId.toString(16).padStart(4, "0")}:${productId.toString(16).padStart(4, "0")}`;
+  }
+  return "default";
+}
 
 function loadMeasuredSpeedBps(): number {
   try {
@@ -155,6 +191,10 @@ export function App() {
   // Device & HID State
   const [connected, setConnected] = useState(false);
   const [deviceName, setDeviceName] = useState("");
+  const [deviceCapacityKey, setDeviceCapacityKey] = useState("default");
+  const [flashCapacityMap, setFlashCapacityMap] = useState<Record<string, number>>(
+    loadFlashCapacityMap,
+  );
   const [autoReconnect, setAutoReconnect] = useState<boolean>(loadAutoReconnectPref);
   const [lastDeviceName, setLastDeviceName] = useState<string>(
     () => loadSavedDeviceHint()?.productName ?? "",
@@ -169,8 +209,14 @@ export function App() {
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [transfer, setTransfer] = useState<TransferProgress | null>(null);
-  const [activeTask, setActiveTask] = useState<{ id: string; label: string } | null>(null);
-  const [queuedTasks, setQueuedTasks] = useState<QueueItemSummary[]>([]);
+  const [activeTask, setActiveTask] = useState<{
+    id: string;
+    label: string;
+    reservedBytes?: number;
+  } | null>(null);
+  const [queuedTasks, setQueuedTasks] = useState<
+    Array<QueueItemSummary & { reservedBytes?: number }>
+  >([]);
   const [measuredSpeedBps, setMeasuredSpeedBps] = useState<number>(loadMeasuredSpeedBps);
   const [wasmReadyTick, setWasmReadyTick] = useState(0);
   const [uploadResetKey, setUploadResetKey] = useState(0);
@@ -253,8 +299,86 @@ export function App() {
     isQueueBusy || batchStatus !== null || decodingPercent !== null;
 
   const syncQueueState = useCallback(() => {
-    setQueuedTasks(taskQueueRef.current.map((t) => ({ id: t.id, label: t.label })));
+    setQueuedTasks(
+      taskQueueRef.current.map((t) => ({
+        id: t.id,
+        label: t.label,
+        reservedBytes: t.reservedBytes,
+      })),
+    );
   }, []);
+
+  const flashCapacityMb =
+    flashCapacityMap[deviceCapacityKey] ?? DEFAULT_FLASH_CAPACITY_MB;
+  const flashCapacityBytes =
+    flashCapacityMb > 0 ? Math.round(flashCapacityMb * 1024 * 1024) : null;
+
+  const deviceUsedBytes = useMemo(
+    () => deviceFiles.reduce((sum, f) => sum + f.size, 0),
+    [deviceFiles],
+  );
+  const queuedFlashDeltaBytes = useMemo(() => {
+    let sum = activeTask?.reservedBytes ?? 0;
+    for (const q of queuedTasks) {
+      sum += q.reservedBytes ?? 0;
+    }
+    return sum;
+  }, [activeTask, queuedTasks]);
+
+  const remainingFlashBytes =
+    flashCapacityBytes !== null
+      ? flashCapacityBytes - Math.max(0, deviceUsedBytes + queuedFlashDeltaBytes)
+      : null;
+
+  const handleChangeFlashCapacityMb = useCallback(
+    (nextMb: number) => {
+      const normalized =
+        nextMb <= 0 ? 0 : Math.max(1, Math.min(512, Math.round(nextMb * 10) / 10));
+      setFlashCapacityMap((prev) => {
+        const next = { ...prev, [deviceCapacityKey]: normalized };
+        saveFlashCapacityMap(next);
+        return next;
+      });
+      toast.success(
+        normalized > 0
+          ? `已设置当前设备闪存上限为 ${normalized} MB`
+          : "已关闭当前设备闪存容量拦截（不限制）",
+      );
+    },
+    [deviceCapacityKey],
+  );
+
+  const checkFlashSpaceForUpload = useCallback(
+    (fileName: string, nextBytes: number, replacingOldSize?: number): boolean => {
+      if (flashCapacityBytes === null || !hidClient.isConnected) return true;
+      const currentUsed = deviceFilesRef.current.reduce((sum, f) => sum + f.size, 0);
+      let pendingDelta = activeTaskRef.current?.reservedBytes ?? 0;
+      for (const t of taskQueueRef.current) {
+        pendingDelta += t.reservedBytes ?? 0;
+      }
+      const existingSize =
+        replacingOldSize !== undefined
+          ? replacingOldSize
+          : (deviceFilesRef.current.find(
+              (f) => f.name.toUpperCase() === fileName.toUpperCase(),
+            )?.size ?? 0);
+      const delta = nextBytes - existingSize;
+      if (delta <= 0) return true;
+
+      const projectedBefore = Math.max(0, currentUsed + pendingDelta);
+      const projectedAfter = projectedBefore + delta;
+      if (projectedAfter > flashCapacityBytes) {
+        const avail = Math.max(0, flashCapacityBytes - projectedBefore);
+        const overflow = projectedAfter - flashCapacityBytes;
+        toast.error("键盘闪存空间不足，已拦截写入", {
+          description: `写入 ${fileName} 需 ${formatBytes(nextBytes)}，预计剩余约 ${formatBytes(avail)}（超出 ${formatBytes(overflow)}）。请先删除/瘦身旧文件，或点击容量条调整上限。`,
+        });
+        return false;
+      }
+      return true;
+    },
+    [flashCapacityBytes],
+  );
 
   const drainHidQueue = useCallback(async () => {
     if (queueRunningRef.current) return;
@@ -269,7 +393,7 @@ export function App() {
         const next = taskQueueRef.current.shift();
         if (!next) break;
         activeTaskRef.current = next;
-        setActiveTask({ id: next.id, label: next.label });
+        setActiveTask({ id: next.id, label: next.label, reservedBytes: next.reservedBytes });
         syncQueueState();
         try {
           await next.run();
@@ -293,7 +417,12 @@ export function App() {
    * Deduplicates identical pending/active tasks cleanly via `dedupeKey`.
    */
   const enqueueHidTask = useCallback(
-    (label: string, run: () => Promise<void>, dedupeKey?: string): boolean => {
+    (
+      label: string,
+      run: () => Promise<void>,
+      dedupeKey?: string,
+      reservedBytes?: number,
+    ): boolean => {
       if (dedupeKey) {
         if (
           activeTaskRef.current?.dedupeKey === dedupeKey ||
@@ -307,6 +436,7 @@ export function App() {
         id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         label,
         dedupeKey,
+        reservedBytes,
         run,
       };
       const willWait = queueRunningRef.current || hidClient.isBusy;
@@ -440,6 +570,7 @@ export function App() {
       setActiveTask(null);
       setConnected(false);
       setDeviceName("");
+      setDeviceCapacityKey("default");
       setDeviceFiles([]);
       setHasAuxDisplay(false);
       setDetectedSpec(null);
@@ -650,6 +781,7 @@ export function App() {
       manualDisconnectRef.current = false;
       setConnected(true);
       setDeviceName(info.productName);
+      setDeviceCapacityKey(makeDeviceCapacityKey(info.vendorId, info.productId));
       setLastDeviceName(info.productName);
       setHasAuxDisplay(info.hasAuxDisplay);
       saveDeviceHint({
@@ -748,6 +880,7 @@ export function App() {
     await hidClient.disconnect();
     setConnected(false);
     setDeviceName("");
+    setDeviceCapacityKey("default");
     setDeviceFiles([]);
     setDetectedSpec(null);
     setHasAuxDisplay(false);
@@ -1718,9 +1851,16 @@ export function App() {
       binary: Uint8Array,
       taskLabel: string,
       successDesc?: string,
-    ) => {
+    ): boolean => {
+      if (!checkFlashSpaceForUpload(safeName, binary.length)) {
+        return false;
+      }
+      const existingSize =
+        deviceFilesRef.current.find((f) => f.name.toUpperCase() === safeName.toUpperCase())
+          ?.size ?? 0;
+      const reservedDelta = Math.max(0, binary.length - existingSize);
       const binaryCopy = binary.slice();
-      enqueueHidTask(
+      return enqueueHidTask(
         taskLabel,
         async () => {
           const controller = new AbortController();
@@ -1778,9 +1918,17 @@ export function App() {
           }
         },
         `upload:${safeName}`,
+        reservedDelta,
       );
     },
-    [cacheDeviceBytes, enqueueHidTask, recordMeasuredSpeed, refreshDeviceFiles, scanDeviceCovers],
+    [
+      cacheDeviceBytes,
+      checkFlashSpaceForUpload,
+      enqueueHidTask,
+      recordMeasuredSpeed,
+      refreshDeviceFiles,
+      scanDeviceCovers,
+    ],
   );
 
   const handleQuickOptimizeUploadLibraryItem = async (item: LibraryItem) => {
@@ -1818,15 +1966,16 @@ export function App() {
           ? `已自动优化 ${total}F → ${optimized.outputFrameCount}F（${formatBytes(optimized.optimizedBytes)}，省 ${optimized.savedPercent}%）`
           : `${optimized.outputFrameCount}F · ${formatBytes(optimized.optimizedBytes)}`;
 
-      if (!queueRunningRef.current && !hidClient.isBusy) {
-        toast.info(`开始写入 ${prepared.targetFileName}`, { description: savedDesc });
-      }
-      enqueueDirectBinaryUpload(
+      const wasBusy = queueRunningRef.current || hidClient.isBusy;
+      const enqueued = enqueueDirectBinaryUpload(
         prepared.targetFileName,
         optimized.binary,
         `优化写入 · ${prepared.targetFileName}`,
         savedDesc,
       );
+      if (enqueued && !wasBusy) {
+        toast.info(`开始写入 ${prepared.targetFileName}`, { description: savedDesc });
+      }
     } catch (err) {
       toast.dismiss(loadingToastId);
       toast.error("优化上传失败", {
@@ -1892,7 +2041,13 @@ export function App() {
       return;
     }
 
+    const latestBeforeReplace = resolveLatestDeviceFile(file);
+    if (!checkFlashSpaceForUpload(latestBeforeReplace.name, optimizedBinary.length, latestBeforeReplace.size)) {
+      return;
+    }
+
     const binaryCopy = optimizedBinary.slice();
+    const replaceDelta = binaryCopy.length - latestBeforeReplace.size;
     enqueueHidTask(
       `优化替换 · ${file.name}`,
       async () => {
@@ -1968,6 +2123,7 @@ export function App() {
         }
       },
       `replace:${file.name}`,
+      replaceDelta,
     );
   };
 
@@ -1994,6 +2150,7 @@ export function App() {
         }
       },
       `delete:${file.name}`,
+      -file.size,
     );
   };
 
@@ -2007,6 +2164,15 @@ export function App() {
     const safeName = sanitizeDosFileName(targetFileName);
     setTargetFileName(safeName);
     const binarySnapshot = activeCompiled.binary.slice();
+
+    if (!checkFlashSpaceForUpload(safeName, binarySnapshot.length)) {
+      throw new Error("闪存空间不足");
+    }
+
+    const existingSize =
+      deviceFilesRef.current.find((f) => f.name.toUpperCase() === safeName.toUpperCase())?.size ??
+      0;
+    const uploadReservedDelta = Math.max(0, binarySnapshot.length - existingSize);
 
     const executeUpload = async () => {
       const controller = new AbortController();
@@ -2065,7 +2231,12 @@ export function App() {
 
     // If another HID task is currently running, queue cleanly and return immediately
     if (queueRunningRef.current || hidClient.isBusy) {
-      enqueueHidTask(`写入键盘 · ${safeName}`, executeUpload, `upload:${safeName}`);
+      enqueueHidTask(
+        `写入键盘 · ${safeName}`,
+        executeUpload,
+        `upload:${safeName}`,
+        uploadReservedDelta,
+      );
       return;
     }
 
@@ -2082,6 +2253,7 @@ export function App() {
           }
         },
         `upload:${safeName}`,
+        uploadReservedDelta,
       );
       if (!added) resolve();
     });
@@ -2347,6 +2519,73 @@ export function App() {
     }
   };
 
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      const dt = e.clipboardData;
+      if (!dt) return;
+
+      const files: File[] = [];
+      const pad2 = (n: number) => String(n).padStart(2, "0");
+      const now = new Date();
+      const stamp = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+
+      const normalizePastedFile = (file: File, idx: number): File => {
+        const lower = file.name.toLowerCase();
+        if (!file.name || lower === "image.png" || lower === "image.jpg" || lower === "image.webp") {
+          const ext =
+            file.type === "image/gif"
+              ? "gif"
+              : file.type === "image/jpeg"
+                ? "jpg"
+                : file.type === "image/webp"
+                  ? "webp"
+                  : file.type === "video/mp4"
+                    ? "mp4"
+                    : file.type === "video/webm"
+                      ? "webm"
+                      : "png";
+          const suffix = idx > 0 ? `_${idx + 1}` : "";
+          return new File([file], `剪贴板_${stamp}${suffix}.${ext}`, {
+            type: file.type || "image/png",
+            lastModified: Date.now(),
+          });
+        }
+        return file;
+      };
+
+      if (dt.items && dt.items.length > 0) {
+        for (let i = 0; i < dt.items.length; i++) {
+          const item = dt.items[i];
+          if (item.kind === "file") {
+            const f = item.getAsFile();
+            if (f) files.push(normalizePastedFile(f, files.length));
+          }
+        }
+      } else if (dt.files && dt.files.length > 0) {
+        for (let i = 0; i < dt.files.length; i++) {
+          files.push(normalizePastedFile(dt.files[i], files.length));
+        }
+      }
+
+      if (files.length === 0) return;
+      e.preventDefault();
+      void handleImportLocalFiles(files);
+    };
+
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [handleImportLocalFiles]);
+
   return (
     <div
       className="grid h-dvh w-screen grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-[#f5f5f7] text-neutral-950 transition-colors duration-300 dark:bg-[#0b0c10] dark:text-neutral-100"
@@ -2432,6 +2671,8 @@ export function App() {
                 rawFrameCount={sourceFrames.length}
                 targetFileName={targetFileName}
                 uploadResetKey={uploadResetKey}
+                flashCapacityBytes={flashCapacityBytes}
+                remainingFlashBytes={remainingFlashBytes}
                 onChangeFileName={setTargetFileName}
                 onRegenerateFileName={() => setTargetFileName(generateAutoFileName("M"))}
                 onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
@@ -2446,8 +2687,12 @@ export function App() {
         ) : (
           <VaultView
             connected={connected}
+            deviceName={deviceName}
             isBusy={isQueueBusy}
             deviceFiles={deviceFiles}
+            flashCapacityMb={flashCapacityMb}
+            queuedFlashDeltaBytes={queuedFlashDeltaBytes}
+            onChangeFlashCapacityMb={handleChangeFlashCapacityMb}
             devicePreviews={devicePreviews}
             loadingFiles={loadingFiles}
             batchStatus={batchStatus}
@@ -2525,6 +2770,7 @@ export function App() {
         target={optimizerTarget}
         measuredSpeedBps={measuredSpeedBps}
         isBusy={isQueueBusy}
+        remainingFlashBytes={remainingFlashBytes}
         onClose={() => setOptimizerTarget(null)}
         onConfirmReplace={handleConfirmReplaceOptimized}
       />

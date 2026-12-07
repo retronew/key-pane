@@ -2,6 +2,7 @@ import {
   Archive,
   BookmarkCheck,
   BookmarkPlus,
+  ChevronDown,
   Download,
   Eye,
   FileUp,
@@ -34,6 +35,11 @@ import {
   GlassDialogTitle,
 } from "@/components/liquid-glass/glass-dialog";
 import { GlassInput } from "@/components/liquid-glass/glass-input";
+import {
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverTrigger,
+} from "@/components/liquid-glass/glass-popover";
 import { AppTooltip } from "@/components/ui/AppTooltip";
 import { parseAmkBinary } from "@/lib/amkCodec";
 import { formatBytes } from "@/lib/format";
@@ -53,7 +59,19 @@ export interface DevicePreviewRecord {
 }
 
 const STORAGE_VAULT_AUTOPLAY = "keypane:vault-autoplay";
+const STORAGE_VAULT_TAB = "keypane:vault-tab";
+const FLASH_CAPACITY_PRESETS_MB = [4, 8, 15, 16, 32] as const;
 const parsedLibraryAmkCache = new Map<string, DecodedFrame[]>();
+
+function loadVaultTabPref(connected: boolean): "device" | "library" {
+  try {
+    const raw = localStorage.getItem(STORAGE_VAULT_TAB);
+    if (raw === "device" || raw === "library") return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return connected ? "device" : "library";
+}
 
 function loadVaultAutoPlayPref(): boolean {
   try {
@@ -270,8 +288,12 @@ function LibraryCardPreview({ item, playing }: { item: LibraryItem; playing: boo
 
 interface VaultViewProps {
   connected: boolean;
+  deviceName: string;
   isBusy: boolean;
   deviceFiles: DeviceFileEntry[];
+  flashCapacityMb: number;
+  queuedFlashDeltaBytes: number;
+  onChangeFlashCapacityMb: (nextMb: number) => void;
   devicePreviews: Record<string, DevicePreviewRecord>;
   loadingFiles: boolean;
   batchStatus: string | null;
@@ -300,8 +322,12 @@ interface VaultViewProps {
 
 export function VaultView({
   connected,
+  deviceName,
   isBusy,
   deviceFiles,
+  flashCapacityMb,
+  queuedFlashDeltaBytes,
+  onChangeFlashCapacityMb,
   devicePreviews,
   loadingFiles,
   batchStatus,
@@ -327,8 +353,11 @@ export function VaultView({
   onExportLibraryItem,
   onExportAllLibrary,
 }: VaultViewProps) {
-  const [tab, setTab] = useState<"device" | "library">(connected ? "device" : "library");
+  const [tab, setTab] = useState<"device" | "library">(() => loadVaultTabPref(connected));
   const [search, setSearch] = useState("");
+  const [customCapInput, setCustomCapInput] = useState(() =>
+    flashCapacityMb > 0 ? String(flashCapacityMb) : "15",
+  );
   const [autoPlayCards, setAutoPlayCards] = useState<boolean>(loadVaultAutoPlayPref);
   const [hoveredCardKey, setHoveredCardKey] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -337,6 +366,15 @@ export function VaultView({
   const [pendingDeleteLocal, setPendingDeleteLocal] = useState<LibraryItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleChangeTab = (next: "device" | "library") => {
+    setTab(next);
+    try {
+      localStorage.setItem(STORAGE_VAULT_TAB, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const toggleAutoPlayCards = () => {
     setAutoPlayCards((prev) => {
@@ -354,6 +392,17 @@ export function VaultView({
     () => deviceFiles.reduce((sum, f) => sum + f.size, 0),
     [deviceFiles],
   );
+  const flashCapacityBytes =
+    flashCapacityMb > 0 ? Math.round(flashCapacityMb * 1024 * 1024) : null;
+  const projectedDeviceBytes = Math.max(0, totalDeviceBytes + queuedFlashDeltaBytes);
+  const usedRatio =
+    flashCapacityBytes && flashCapacityBytes > 0
+      ? Math.min(1, projectedDeviceBytes / flashCapacityBytes)
+      : 0;
+  const remainingBytes =
+    flashCapacityBytes !== null ? flashCapacityBytes - projectedDeviceBytes : null;
+  const isSpaceLow = remainingBytes !== null && usedRatio >= 0.85;
+  const isSpaceFull = remainingBytes !== null && remainingBytes <= 0;
   const animDeviceFiles = useMemo(
     () => deviceFiles.filter((f) => !f.isSystem),
     [deviceFiles],
@@ -396,7 +445,7 @@ export function VaultView({
           aria-label="资源分类"
           size="sm"
           value={tab}
-          onValueChange={setTab}
+          onValueChange={handleChangeTab}
           options={[
             {
               value: "device",
@@ -419,9 +468,196 @@ export function VaultView({
               </span>
             )}
             {connected && !batchStatus && (
-              <span className="font-mono text-[11px] font-normal text-neutral-500 tabular-nums dark:text-neutral-400">
-                已用 {formatBytes(totalDeviceBytes)}
-              </span>
+              <GlassPopover>
+                <GlassPopoverTrigger>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCustomCapInput(flashCapacityMb > 0 ? String(flashCapacityMb) : "15")
+                    }
+                    className={`inline-flex h-8 items-center gap-2 rounded-full border px-2.5 font-mono text-[11px] font-normal tabular-nums transition-colors ${
+                      isSpaceFull
+                        ? "border-red-500/35 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:border-red-400/35 dark:text-red-300"
+                        : isSpaceLow
+                          ? "border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:border-amber-400/35 dark:text-amber-300"
+                          : "border-black/[0.08] bg-neutral-100/90 text-neutral-700 hover:bg-neutral-200/80 dark:border-white/[0.1] dark:bg-neutral-800/90 dark:text-neutral-200 dark:hover:bg-neutral-700/80"
+                    }`}
+                  >
+                    {flashCapacityBytes !== null ? (
+                      <>
+                        <span className="h-1.5 w-11 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
+                          <span
+                            className={`block h-full rounded-full transition-all ${
+                              isSpaceFull
+                                ? "bg-red-500"
+                                : isSpaceLow
+                                  ? "bg-amber-500"
+                                  : "bg-blue-600 dark:bg-blue-400"
+                            }`}
+                            style={{ width: `${Math.round(usedRatio * 100)}%` }}
+                          />
+                        </span>
+                        <span>
+                          {formatBytes(totalDeviceBytes)} / {flashCapacityMb} MB
+                        </span>
+                        <span className="text-[10px] opacity-70">
+                          {remainingBytes !== null && remainingBytes >= 0
+                            ? `剩 ${formatBytes(remainingBytes)}`
+                            : `超 ${formatBytes(Math.abs(remainingBytes ?? 0))}`}
+                        </span>
+                      </>
+                    ) : (
+                      <span>已用 {formatBytes(totalDeviceBytes)} · 不限</span>
+                    )}
+                    <ChevronDown className="h-3 w-3 opacity-60" />
+                  </button>
+                </GlassPopoverTrigger>
+                <GlassPopoverContent
+                  align="end"
+                  sideOffset={8}
+                  className="w-72 space-y-3 p-3.5 text-xs"
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-neutral-900 dark:text-white">
+                        键盘闪存容量上限
+                      </span>
+                      <span className="max-w-[120px] truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
+                        {deviceName || "当前设备"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
+                      AMK 协议无法自动读取总容量，按设备 VID/PID 独立记忆并在写入前拦截超限。
+                    </p>
+                  </div>
+
+                  {/* Live space summary */}
+                  <div className="space-y-1.5 rounded-xl bg-black/[0.04] px-3 py-2 font-mono text-[11px] tabular-nums dark:bg-white/[0.06]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-sans text-neutral-500 dark:text-neutral-400">
+                        闪存当前已用
+                      </span>
+                      <span className="text-neutral-900 dark:text-white">
+                        {formatBytes(totalDeviceBytes)}
+                      </span>
+                    </div>
+                    {queuedFlashDeltaBytes !== 0 && (
+                      <div className="flex items-center justify-between">
+                        <span className="font-sans text-neutral-500 dark:text-neutral-400">
+                          队列预计变动
+                        </span>
+                        <span
+                          className={
+                            queuedFlashDeltaBytes > 0
+                              ? "text-blue-600 dark:text-blue-400"
+                              : "text-emerald-600 dark:text-emerald-400"
+                          }
+                        >
+                          {queuedFlashDeltaBytes > 0 ? "+" : "-"}
+                          {formatBytes(Math.abs(queuedFlashDeltaBytes))}
+                        </span>
+                      </div>
+                    )}
+                    {remainingBytes !== null && (
+                      <div className="flex items-center justify-between border-t border-black/[0.06] pt-1.5 dark:border-white/[0.08]">
+                        <span className="font-sans text-neutral-500 dark:text-neutral-400">
+                          预计剩余空间
+                        </span>
+                        <span
+                          className={
+                            remainingBytes < 0
+                              ? "font-medium text-red-600 dark:text-red-400"
+                              : remainingBytes < 1024 * 1024
+                                ? "font-medium text-amber-600 dark:text-amber-400"
+                                : "font-medium text-emerald-600 dark:text-emerald-400"
+                          }
+                        >
+                          {remainingBytes >= 0
+                            ? formatBytes(remainingBytes)
+                            : `超出 ${formatBytes(Math.abs(remainingBytes))}`}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Preset capacity pills */}
+                  <div className="flex flex-wrap gap-1.5">
+                    {FLASH_CAPACITY_PRESETS_MB.map((mb) => {
+                      const active = flashCapacityMb === mb;
+                      return (
+                        <button
+                          key={mb}
+                          type="button"
+                          data-glass-pick=""
+                          onClick={() => {
+                            setCustomCapInput(String(mb));
+                            onChangeFlashCapacityMb(mb);
+                          }}
+                          className={`h-7 rounded-full px-2.5 font-mono text-[11px] transition-colors ${
+                            active
+                              ? "bg-blue-600 font-medium text-white"
+                              : "bg-black/[0.06] text-neutral-700 hover:bg-black/[0.11] dark:bg-white/[0.09] dark:text-neutral-200 dark:hover:bg-white/[0.15]"
+                          }`}
+                        >
+                          {mb} MB
+                        </button>
+                      );
+                    })}
+                    <button
+                      type="button"
+                      data-glass-pick=""
+                      onClick={() => onChangeFlashCapacityMb(0)}
+                      className={`h-7 rounded-full px-2.5 text-[11px] transition-colors ${
+                        flashCapacityMb === 0
+                          ? "bg-neutral-900 font-medium text-white dark:bg-white dark:text-neutral-950"
+                          : "bg-black/[0.06] text-neutral-700 hover:bg-black/[0.11] dark:bg-white/[0.09] dark:text-neutral-200 dark:hover:bg-white/[0.15]"
+                      }`}
+                    >
+                      不限制
+                    </button>
+                  </div>
+
+                  {/* Custom MB input */}
+                  <div className="flex items-center gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type="number"
+                        min={1}
+                        max={512}
+                        step={0.5}
+                        value={customCapInput}
+                        onChange={(e) => setCustomCapInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            const val = Number(customCapInput);
+                            if (Number.isFinite(val) && val >= 1) {
+                              onChangeFlashCapacityMb(val);
+                            }
+                          }
+                        }}
+                        placeholder="自定义容量"
+                        className="h-8 w-full rounded-full border border-black/10 bg-white/80 pr-9 pl-3 font-mono text-xs text-neutral-900 outline-none focus:border-blue-500 dark:border-white/15 dark:bg-neutral-900/80 dark:text-white"
+                      />
+                      <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[10px] text-neutral-400">
+                        MB
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      data-glass-pick=""
+                      onClick={() => {
+                        const val = Number(customCapInput);
+                        if (Number.isFinite(val) && val >= 1) {
+                          onChangeFlashCapacityMb(val);
+                        }
+                      }}
+                      className="h-8 shrink-0 rounded-full bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-500"
+                    >
+                      应用
+                    </button>
+                  </div>
+                </GlassPopoverContent>
+              </GlassPopover>
             )}
             {connected && animDeviceFiles.length > 0 && (
               <>

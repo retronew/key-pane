@@ -912,7 +912,9 @@ export class MatrixHidClient {
           totalRetries++;
           if (consecutiveRetries >= maxRetries) {
             throw new Error(
-              msg.includes("Timeout") ? "写入连续超时丢包" : "设备闪存持续忙碌拒绝写入",
+              msg.includes("Timeout")
+                ? "写入连续超时丢包（请检查 USB 连接或确认闪存未满）"
+                : "设备闪存拒绝写入（可能空间已满，请先删除或瘦身旧文件）",
             );
           }
           // Adaptive short backoff instead of hardcoded 500ms
