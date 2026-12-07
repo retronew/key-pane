@@ -23,6 +23,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
+  Zap,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -660,6 +661,7 @@ interface VaultViewProps {
   onDeleteDeviceFile: (file: DeviceFileEntry) => Promise<void>;
   onImportLocalFiles: (files: FileList | File[]) => Promise<void>;
   onSelectLibraryItem: (item: LibraryItem) => Promise<void>;
+  onDirectUploadLibraryItem: (item: LibraryItem) => Promise<void>;
   onQuickUploadLibraryItem: (item: LibraryItem) => Promise<void>;
   onOptimizeUploadLibraryItem: (item: LibraryItem) => Promise<void>;
   onRenameLibraryItem: (id: string, newName: string) => Promise<void>;
@@ -694,6 +696,7 @@ export function VaultView({
   onDeleteDeviceFile,
   onImportLocalFiles,
   onSelectLibraryItem,
+  onDirectUploadLibraryItem,
   onQuickUploadLibraryItem,
   onOptimizeUploadLibraryItem,
   onRenameLibraryItem,
@@ -1344,16 +1347,30 @@ export function VaultView({
                             onClick={(e) => e.stopPropagation()}
                           >
                             <AppTooltip
-                              content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
+                              content="直接原样上传键盘（不优化、原帧直传，支持排队）"
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label="直接上传键盘"
+                                onClick={() => void onDirectUploadLibraryItem(item)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                              >
+                                <Upload className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+
+                            <AppTooltip
+                              content="一键均衡优化并上传键盘（自动归档分组，支持排队）"
                               side="top"
                             >
                               <button
                                 type="button"
                                 aria-label="一键优化上传键盘"
                                 onClick={() => void onQuickUploadLibraryItem(item)}
-                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-indigo-500"
                               >
-                                <Upload className="h-3 w-3" />
+                                <Zap className="h-3 w-3" />
                               </button>
                             </AppTooltip>
 
@@ -1583,16 +1600,30 @@ export function VaultView({
                           onClick={(e) => e.stopPropagation()}
                         >
                           <AppTooltip
-                            content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
+                            content="直接原样上传键盘（不优化、原帧直传，支持排队）"
+                            side="top"
+                          >
+                            <button
+                              type="button"
+                              aria-label="直接上传键盘"
+                              onClick={() => void onDirectUploadLibraryItem(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                            >
+                              <Upload className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip
+                            content="一键均衡优化并上传键盘（自动归档分组，支持排队）"
                             side="top"
                           >
                             <button
                               type="button"
                               aria-label="一键优化上传键盘"
                               onClick={() => void onQuickUploadLibraryItem(item)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-indigo-500"
                             >
-                              <Upload className="h-3 w-3" />
+                              <Zap className="h-3 w-3" />
                             </button>
                           </AppTooltip>
 
@@ -1770,7 +1801,20 @@ export function VaultView({
                           className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <AppTooltip content="一键优化并直接上传键盘（支持排队）" side="top">
+                          <AppTooltip content="直接原样上传键盘（不优化、原帧直传，支持排队）" side="top">
+                            <button
+                              type="button"
+                              aria-label="直接上传键盘"
+                              onClick={() => {
+                                setOpenFolderKey(null);
+                                void onDirectUploadLibraryItem(item);
+                              }}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                            >
+                              <Upload className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                          <AppTooltip content="一键均衡优化并上传键盘（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="一键优化上传键盘"
@@ -1778,9 +1822,9 @@ export function VaultView({
                                 setOpenFolderKey(null);
                                 void onQuickUploadLibraryItem(item);
                               }}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-indigo-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-indigo-500"
                             >
-                              <Upload className="h-3 w-3" />
+                              <Zap className="h-3 w-3" />
                             </button>
                           </AppTooltip>
                           <AppTooltip content="瘦身对比调参后上传键盘" side="top">

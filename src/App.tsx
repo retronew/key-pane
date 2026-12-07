@@ -29,7 +29,9 @@ import {
   type CompiledAnimation,
   type RenderedStudioBase,
   compileAnimation,
+  encodeRgb565BE,
   exportFramesToGif,
+  packAmkBinary,
   packMxaArchive,
   parseAmkBinary,
   renderStudioBaseFrames,
@@ -2020,6 +2022,80 @@ export function App() {
     [archiveItemWithHashDedup],
   );
 
+  /**
+   * Direct upload from Local Library WITHOUT any compression/optimization:
+   * - If already a hardware-matching `.CRS` binary (and no blueprint override), uploads raw bytes 1:1.
+   * - Otherwise encodes all original frames at native timing to `.CRS` without dropping/merging frames.
+   */
+  const handleDirectUploadLibraryItem = async (item: LibraryItem) => {
+    if (!hidClient.isConnected) {
+      const ok = await handleConnect(false);
+      if (!ok) return;
+    }
+
+    const bytes =
+      item.originalBuffer instanceof Uint8Array
+        ? item.originalBuffer
+        : new Uint8Array(item.originalBuffer);
+    const targetFileName = resolveLibraryTargetFileName(item);
+
+    // Zero-loss fast path: already an AMK `.CRS` matching current screen resolution with no blueprint override
+    if (!item.blueprint && (item.type === "amk_bin" || /\.(crs|anim|bin)$/i.test(item.name))) {
+      try {
+        const parsed = parseAmkBinary(bytes);
+        if (parsed.width === screenSpec.width && parsed.height === screenSpec.height) {
+          const desc = `原样直传 ${parsed.frames.length}F · ${formatBytes(bytes.length)}（未二次压缩）`;
+          const wasBusy = queueRunningRef.current || hidClient.isBusy;
+          const enqueued = enqueueDirectBinaryUpload(
+            targetFileName,
+            bytes,
+            `直传写入 · ${targetFileName}`,
+            desc,
+          );
+          if (enqueued && !wasBusy) {
+            toast.info(`开始原样写入 ${targetFileName}`, { description: desc });
+          }
+          return;
+        }
+      } catch {
+        // Fall through to full decode & pack
+      }
+    }
+
+    const loadingToastId = toast.loading(`正在准备原样直传：${item.name}...`);
+    try {
+      const prepared = await prepareLibraryItemForHardware(item);
+      const rawFrames = prepared.frames.slice(0, 255).map((f) => ({
+        delay: Math.max(20, Math.round((f.delay || 100) / Math.max(0.1, prepared.speed))),
+        data: encodeRgb565BE(
+          f.imageData.data,
+          screenSpec.width,
+          screenSpec.height,
+          prepared.dither,
+        ),
+      }));
+      const binary = packAmkBinary(rawFrames, screenSpec.width, screenSpec.height, screenSpec.magic);
+      toast.dismiss(loadingToastId);
+
+      const desc = `原样直传 ${rawFrames.length}F · ${formatBytes(binary.length)}（未优化）`;
+      const wasBusy = queueRunningRef.current || hidClient.isBusy;
+      const enqueued = enqueueDirectBinaryUpload(
+        prepared.targetFileName,
+        binary,
+        `直传写入 · ${prepared.targetFileName}`,
+        desc,
+      );
+      if (enqueued && !wasBusy) {
+        toast.info(`开始原样写入 ${prepared.targetFileName}`, { description: desc });
+      }
+    } catch (err) {
+      toast.dismiss(loadingToastId);
+      toast.error("直接上传失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleQuickOptimizeUploadLibraryItem = async (item: LibraryItem) => {
     if (!hidClient.isConnected) {
       const ok = await handleConnect(false);
@@ -2921,6 +2997,7 @@ export function App() {
             onDeleteDeviceFile={handleDeleteDeviceFile}
             onImportLocalFiles={handleImportLocalFiles}
             onSelectLibraryItem={handleSelectLibraryItem}
+            onDirectUploadLibraryItem={handleDirectUploadLibraryItem}
             onQuickUploadLibraryItem={handleQuickOptimizeUploadLibraryItem}
             onOptimizeUploadLibraryItem={handlePreviewOptimizeLibraryItem}
             onRenameLibraryItem={handleRenameLibraryItem}
