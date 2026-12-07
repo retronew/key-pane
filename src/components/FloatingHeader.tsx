@@ -190,19 +190,20 @@ export function FloatingHeader({
             </span>
           </AppTooltip>
 
-          {/* Genuine Liquid Glass Popover — snappy 250ms quick tempo, zero nested WebGL flashes */}
+          {/* Native Liquid Glass Popover — default spring tempo + subtle glass-native surfaces (no white-box flash) */}
           <GlassPopover
             open={specOpen}
             onOpenChange={(open) => {
-              if (open) {
-                setCustomW(screenSpec.width);
-                setCustomH(screenSpec.height);
-                setCustomMagic(screenSpec.magic);
-              }
               setSpecOpen(open);
+              if (open) {
+                queueMicrotask(() => {
+                  setCustomW(screenSpec.width);
+                  setCustomH(screenSpec.height);
+                  setCustomMagic(screenSpec.magic);
+                });
+              }
             }}
             from="top"
-            tempo="quick"
           >
             <GlassPopoverTrigger
               disabled={isBusy}
@@ -252,8 +253,8 @@ export function FloatingHeader({
                       }}
                       className={`flex items-center gap-2 rounded-xl px-2.5 py-2 text-left transition-colors ${
                         selected
-                          ? "bg-blue-600/15 text-blue-700 ring-1 ring-blue-500/45 dark:bg-blue-500/25 dark:text-blue-300"
-                          : "bg-white/65 text-neutral-800 hover:bg-white/85 dark:bg-white/[0.08] dark:text-neutral-100 dark:hover:bg-white/[0.14]"
+                          ? "bg-blue-600/14 text-blue-700 ring-1 ring-blue-500/40 dark:bg-blue-500/24 dark:text-blue-300"
+                          : "bg-black/[0.04] text-neutral-800 hover:bg-black/[0.08] dark:bg-white/[0.07] dark:text-neutral-100 dark:hover:bg-white/[0.13]"
                       }`}
                     >
                       <AspectMiniature width={opt.width} height={opt.height} active={selected} />
@@ -290,7 +291,7 @@ export function FloatingHeader({
                           className={`rounded-md px-2 py-0.5 font-mono text-[10px] font-medium transition-colors ${
                             customMagic === m
                               ? "bg-neutral-900 text-white dark:bg-white dark:text-neutral-950"
-                              : "bg-white/65 text-neutral-700 hover:bg-white/90 dark:bg-white/[0.1] dark:text-neutral-200 dark:hover:bg-white/[0.16]"
+                              : "bg-black/[0.05] text-neutral-700 hover:bg-black/[0.1] dark:bg-white/[0.1] dark:text-neutral-200 dark:hover:bg-white/[0.16]"
                           }`}
                         >
                           {m}

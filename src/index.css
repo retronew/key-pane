@@ -38,14 +38,14 @@
   }
 }
 
-/* Soften heavy default weights inside WebGL Liquid Glass controls for crisp CJK legibility */
+/* Keep consistent native 500 weight across GlassTabs items (DOM & WebGL Canvas lens match 1:1) */
 [data-glass-host] {
   font-weight: 400 !important;
   letter-spacing: -0.005em;
 }
 
-[data-glass-host] [aria-selected="true"],
-[data-glass-host] [data-selected] {
+[data-glass-host] [role="radio"],
+[data-glass-host] [role="tab"] {
   font-weight: 500 !important;
 }
 
