@@ -220,11 +220,14 @@ function FlashOptimizerBody({
     }
   }, [target]);
 
+  const hasResultRef = useRef(false);
+
   // Run every slider/preset/budget adjustment completely off-main-thread in Rust Wasm Worker!
   useEffect(() => {
     if (target.frames.length === 0) return;
     if (!sessionReady && typeof Worker !== "undefined") return;
     let cancelled = false;
+    const delayMs = hasResultRef.current ? 20 : 0;
 
     const timer = window.setTimeout(() => {
       if (typeof Worker === "undefined") {
@@ -274,6 +277,7 @@ function FlashOptimizerBody({
               ? Math.max(0, Math.round((1 - binary.length / target.file.size) * 100))
               : 0;
 
+          hasResultRef.current = true;
           setResult({
             binary,
             frames: previewFrames,
@@ -292,7 +296,7 @@ function FlashOptimizerBody({
             estimatedUploadSec: Math.max(0.5, binary.length / Math.max(1000, measuredSpeedBps)),
           });
         });
-    }, 20);
+    }, delayMs);
 
     return () => {
       cancelled = true;
@@ -375,13 +379,25 @@ function FlashOptimizerBody({
   };
 
   const isUploadMode = target.mode === "upload";
-  if (!result) return null;
+  const displayOriginalBytes = result?.originalBytes ?? target.file.size;
+  const displayOriginalFrames = result?.originalFrameCount ?? frameCount;
+  const displayOptimizedBytes = result?.optimizedBytes ?? target.file.size;
+  const displayOutputFrames = result?.outputFrameCount ?? frameCount;
+  const displayPreviewFrames = result?.frames ?? target.frames;
+  const displaySavedPercent = result?.savedPercent ?? 0;
+  const displaySavedBytes = result?.savedBytes ?? 0;
+  const displayMergedSimilar = result?.mergedSimilarCount ?? 0;
+  const displayMotionPruned = result?.motionPrunedCount ?? 0;
+  const displayLoopTrimmed = result?.loopTrimmedCount ?? 0;
+  const displayEffectiveFps = result?.effectiveFps ?? 0;
+  const displayEtaSec =
+    result?.estimatedUploadSec ?? Math.max(0.5, target.file.size / Math.max(1000, measuredSpeedBps));
 
   const projectedDelta = isUploadMode
-    ? result.optimizedBytes
-    : result.optimizedBytes - target.file.size;
+    ? displayOptimizedBytes
+    : displayOptimizedBytes - target.file.size;
   const flashOverflowBytes =
-    remainingFlashBytes !== null && projectedDelta > remainingFlashBytes
+    result && remainingFlashBytes !== null && projectedDelta > remainingFlashBytes
       ? projectedDelta - Math.max(0, remainingFlashBytes)
       : 0;
 
@@ -402,7 +418,7 @@ function FlashOptimizerBody({
             {isUploadMode
               ? `实时对比优化前后效果，确认后直接写入键盘（目标文件 ${target.file.name}）。`
               : "实时对比压缩前后效果，确认后先删旧再原名写入键盘闪存。"}
-            {result.loopTrimmedCount > 0 && `（已无损裁掉重复循环 ${result.loopTrimmedCount} 帧）`}
+            {displayLoopTrimmed > 0 && `（已无损裁掉重复循环 ${displayLoopTrimmed} 帧）`}
           </GlassDialogDescription>
         </div>
 
@@ -426,7 +442,7 @@ function FlashOptimizerBody({
               原文件
             </span>
             <span className="font-mono text-neutral-500 dark:text-neutral-400">
-              {formatBytes(result.originalBytes)} · {result.originalFrameCount}F
+              {formatBytes(displayOriginalBytes)} · {displayOriginalFrames}F
             </span>
           </div>
           <SyncCanvasPlayer
@@ -440,16 +456,18 @@ function FlashOptimizerBody({
         {/* Savings Arrow */}
         <div className="flex flex-col items-center gap-1 px-1 text-center">
           <ArrowRight className="h-4 w-4 text-neutral-400" />
-          {result.savedPercent > 0 ? (
+          {!result ? (
+            <span className="font-mono text-[10px] text-neutral-400">计算中</span>
+          ) : displaySavedPercent > 0 ? (
             <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
-              -{result.savedPercent}%
+              -{displaySavedPercent}%
             </span>
           ) : (
             <span className="font-mono text-[10px] text-neutral-400">0%</span>
           )}
-          {result.savedBytes > 0 && (
+          {displaySavedBytes > 0 && (
             <span className="font-mono text-[10px] text-emerald-600 tabular-nums dark:text-emerald-400">
-              省 {formatBytes(result.savedBytes)}
+              省 {formatBytes(displaySavedBytes)}
             </span>
           )}
         </div>
@@ -461,12 +479,13 @@ function FlashOptimizerBody({
               优化后实时预览
             </span>
             <span className="font-mono text-neutral-800 dark:text-neutral-100">
-              {formatBytes(result.optimizedBytes)} · {result.outputFrameCount}F · ~
-              {formatEta(result.estimatedUploadSec)}
+              {result
+                ? `${formatBytes(displayOptimizedBytes)} · ${displayOutputFrames}F · ~${formatEta(displayEtaSec)}`
+                : "正在计算优化预览..."}
             </span>
           </div>
           <SyncCanvasPlayer
-            frames={result.frames}
+            frames={displayPreviewFrames}
             playing={playing}
             width={target.width}
             height={target.height}
@@ -559,7 +578,7 @@ function FlashOptimizerBody({
         <div className="grid grid-cols-1 gap-x-6 gap-y-3 py-3.5 sm:grid-cols-2">
           <ModalSlider
             label="感知相似合并阈值"
-            meta={`${options.similarityThreshold.toFixed(1)}% · 合并 ${result.mergedSimilarCount} 帧`}
+            meta={`${options.similarityThreshold.toFixed(1)}% · 合并 ${displayMergedSimilar} 帧`}
             min={0}
             max={10}
             step={0.5}
@@ -572,7 +591,7 @@ function FlashOptimizerBody({
 
           <ModalSlider
             label="运动关键帧上限"
-            meta={`${options.maxFrames} 帧 · 精简 ${result.motionPrunedCount} 帧`}
+            meta={`${options.maxFrames} 帧 · 精简 ${displayMotionPruned} 帧`}
             min={Math.min(2, frameCount)}
             max={Math.max(2, frameCount)}
             step={1}
@@ -586,7 +605,7 @@ function FlashOptimizerBody({
         <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3 py-3">
           <div className="flex flex-col gap-1.5">
             <span className="text-[11px] font-normal text-neutral-500 dark:text-neutral-400">
-              帧率上限 · {result.effectiveFps.toFixed(1)} FPS
+              帧率上限{result ? ` · ${displayEffectiveFps.toFixed(1)} FPS` : ""}
             </span>
             <GlassTabs
               aria-label="目标帧率"
@@ -647,10 +666,11 @@ function FlashOptimizerBody({
         <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
           <button
             type="button"
+            disabled={!result}
             onClick={() => {
-              triggerDownload(result.binary, target.file.name);
+              if (result) triggerDownload(result.binary, target.file.name);
             }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/10 bg-neutral-100 px-3.5 text-xs font-normal text-neutral-700 transition-colors hover:bg-neutral-200 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/10 bg-neutral-100 px-3.5 text-xs font-normal text-neutral-700 transition-colors hover:bg-neutral-200 disabled:opacity-50 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
           >
             <Download className="h-3.5 w-3.5" />
             <span>先导出 .CRS</span>
@@ -666,18 +686,21 @@ function FlashOptimizerBody({
           </GlassDialogClose>
           <GlassDialogClose
             variant="solid"
+            disabled={!result}
             onClick={() => {
-              void onConfirmReplace(target.file, result.binary, result.frames);
+              if (result) void onConfirmReplace(target.file, result.binary, result.frames);
             }}
-            className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500"
+            className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500 disabled:opacity-60"
           >
-            {isUploadMode
-              ? isBusy
-                ? `加入写入队列 (${formatBytes(result.optimizedBytes)})`
-                : `写入键盘 (${formatBytes(result.optimizedBytes)})`
-              : isBusy
-                ? `加入替换队列 (${formatBytes(result.optimizedBytes)})`
-                : `替换写入键盘 (${formatBytes(result.optimizedBytes)})`}
+            {!result
+              ? "正在优化..."
+              : isUploadMode
+                ? isBusy
+                  ? `加入写入队列 (${formatBytes(displayOptimizedBytes)})`
+                  : `写入键盘 (${formatBytes(displayOptimizedBytes)})`
+                : isBusy
+                  ? `加入替换队列 (${formatBytes(displayOptimizedBytes)})`
+                  : `替换写入键盘 (${formatBytes(displayOptimizedBytes)})`}
           </GlassDialogClose>
         </div>
       </div>
@@ -693,7 +716,15 @@ export function FlashOptimizerModal({
   onClose,
   onConfirmReplace,
 }: FlashOptimizerModalProps) {
-  const targetKey = target ? `${target.file.name}_${target.file.size}_${target.frames.length}` : "";
+  // Keep the last non-null target mounted while the dialog plays its smooth close animation
+  const [renderedTarget, setRenderedTarget] = useState<FlashOptimizerTarget | null>(target);
+  if (target !== null && target !== renderedTarget) {
+    setRenderedTarget(target);
+  }
+  const activeTarget = target ?? renderedTarget;
+  const targetKey = activeTarget
+    ? `${activeTarget.mode ?? "replace"}_${activeTarget.file.name}_${activeTarget.file.size}_${activeTarget.frames.length}`
+    : "";
 
   return (
     <GlassDialog
@@ -706,10 +737,10 @@ export function FlashOptimizerModal({
         tint={0.96}
         className="w-[min(45rem,calc(100vw-2rem))] p-5"
       >
-        {target && (
+        {activeTarget && (
           <FlashOptimizerBody
             key={targetKey}
-            target={target}
+            target={activeTarget}
             measuredSpeedBps={measuredSpeedBps}
             isBusy={isBusy}
             remainingFlashBytes={remainingFlashBytes}
