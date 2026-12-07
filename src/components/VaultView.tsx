@@ -9,6 +9,7 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Pause,
   Pencil,
   Play,
   PlugZap,
@@ -17,12 +18,11 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
+  Upload,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
   GlassTabs,
 } from "@/components/liquid-glass";
 import {
@@ -35,6 +35,7 @@ import {
 } from "@/components/liquid-glass/glass-dialog";
 import { GlassInput } from "@/components/liquid-glass/glass-input";
 import { AppTooltip } from "@/components/ui/AppTooltip";
+import { parseAmkBinary } from "@/lib/amkCodec";
 import { formatBytes } from "@/lib/format";
 import { makeDevicePreviewKey } from "@/lib/libraryDb";
 import type { DecodedFrame, DeviceFileEntry, LibraryItem } from "@/types/screen";
@@ -51,31 +52,92 @@ export interface DevicePreviewRecord {
   contentHash?: string;
 }
 
-function AnimatedCardCanvas({ frames }: { frames: DecodedFrame[] }) {
+const STORAGE_VAULT_AUTOPLAY = "keypane:vault-autoplay";
+const parsedLibraryAmkCache = new Map<string, DecodedFrame[]>();
+
+function loadVaultAutoPlayPref(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_VAULT_AUTOPLAY);
+    return raw === null ? true : raw !== "false";
+  } catch {
+    return true;
+  }
+}
+
+function getCachedLibraryAmkFrames(item: LibraryItem): DecodedFrame[] {
+  const cacheKey = `${item.id}_${item.size}`;
+  const hit = parsedLibraryAmkCache.get(cacheKey);
+  if (hit) return hit;
+  try {
+    const bytes =
+      item.originalBuffer instanceof Uint8Array
+        ? item.originalBuffer
+        : new Uint8Array(item.originalBuffer);
+    const parsed = parseAmkBinary(bytes).frames;
+    if (parsedLibraryAmkCache.size >= 40) {
+      const oldestKey = parsedLibraryAmkCache.keys().next().value;
+      if (oldestKey) parsedLibraryAmkCache.delete(oldestKey);
+    }
+    parsedLibraryAmkCache.set(cacheKey, parsed);
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+function AnimatedCardCanvas({
+  frames,
+  playing,
+  className = "pixelated h-full w-full object-contain",
+}: {
+  frames: DecodedFrame[];
+  playing: boolean;
+  className?: string;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [inView, setInView] = useState(true);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setInView(Boolean(entries[0]?.isIntersecting));
+      },
+      { rootMargin: "120px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (frames.length === 0) return;
+    const drawFrame = (frame: DecodedFrame | undefined) => {
+      const canvas = canvasRef.current;
+      if (!canvas || !frame) return;
+      if (canvas.width !== frame.imageData.width || canvas.height !== frame.imageData.height) {
+        canvas.width = frame.imageData.width;
+        canvas.height = frame.imageData.height;
+      }
+      canvas.getContext("2d", { willReadFrequently: true })?.putImageData(frame.imageData, 0, 0);
+    };
+
+    if (!playing || !inView || frames.length <= 1) {
+      drawFrame(frames[0]);
+      return;
+    }
+
     let idx = 0;
     let timer = 0;
     let disposed = false;
 
     const tick = () => {
       if (disposed) return;
-      const canvas = canvasRef.current;
       const frame = frames[idx];
-      if (canvas && frame) {
-        if (canvas.width !== frame.imageData.width || canvas.height !== frame.imageData.height) {
-          canvas.width = frame.imageData.width;
-          canvas.height = frame.imageData.height;
-        }
-        canvas.getContext("2d", { willReadFrequently: true })?.putImageData(frame.imageData, 0, 0);
-      }
-      if (frames.length > 1) {
-        const delay = Math.max(25, frame?.delay || 100);
-        idx = (idx + 1) % frames.length;
-        timer = window.setTimeout(tick, delay);
-      }
+      drawFrame(frame);
+      const delay = Math.max(25, frame?.delay || 100);
+      idx = (idx + 1) % frames.length;
+      timer = window.setTimeout(tick, delay);
     };
 
     tick();
@@ -83,9 +145,127 @@ function AnimatedCardCanvas({ frames }: { frames: DecodedFrame[] }) {
       disposed = true;
       clearTimeout(timer);
     };
-  }, [frames]);
+  }, [frames, playing, inView]);
 
-  return <canvas ref={canvasRef} className="pixelated h-full w-full object-contain" />;
+  return <canvas ref={canvasRef} className={className} />;
+}
+
+function LibraryCardPreview({ item, playing }: { item: LibraryItem; playing: boolean }) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [inView, setInView] = useState(true);
+  const [mediaUrl, setMediaUrl] = useState<string | null>(null);
+  const [amkFrames, setAmkFrames] = useState<DecodedFrame[] | null>(null);
+
+  const isSingleStatic = item.frameCount === 1;
+  const isVideo = item.type.startsWith("video/");
+  const isAnimatedImage =
+    !isSingleStatic &&
+    (item.type === "image/gif" || item.type === "image/webp" || /\.gif$/i.test(item.name));
+  const isAmk =
+    !isSingleStatic &&
+    (item.type === "amk_bin" || /\.(crs|anim|bin)$/i.test(item.name));
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        setInView(Boolean(entries[0]?.isIntersecting));
+      },
+      { rootMargin: "120px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const activePlay = playing && inView;
+
+  useEffect(() => {
+    let disposed = false;
+    if (!activePlay || (!isVideo && !isAnimatedImage)) {
+      queueMicrotask(() => {
+        if (!disposed) setMediaUrl(null);
+      });
+      return () => {
+        disposed = true;
+      };
+    }
+    const bytes =
+      item.originalBuffer instanceof Uint8Array
+        ? item.originalBuffer
+        : new Uint8Array(item.originalBuffer);
+    const safeBuf = bytes.buffer.slice(
+      bytes.byteOffset,
+      bytes.byteOffset + bytes.byteLength,
+    ) as ArrayBuffer;
+    const blob = new Blob([safeBuf], {
+      type: item.type || (isVideo ? "video/mp4" : "image/gif"),
+    });
+    const url = URL.createObjectURL(blob);
+    queueMicrotask(() => {
+      if (!disposed) setMediaUrl(url);
+    });
+    return () => {
+      disposed = true;
+      URL.revokeObjectURL(url);
+    };
+  }, [activePlay, isVideo, isAnimatedImage, item.originalBuffer, item.type]);
+
+  useEffect(() => {
+    let disposed = false;
+    if (!activePlay || !isAmk) {
+      queueMicrotask(() => {
+        if (!disposed) setAmkFrames(null);
+      });
+      return () => {
+        disposed = true;
+      };
+    }
+    const frames = getCachedLibraryAmkFrames(item);
+    queueMicrotask(() => {
+      if (!disposed) setAmkFrames(frames.length > 1 ? frames : null);
+    });
+    return () => {
+      disposed = true;
+    };
+  }, [activePlay, isAmk, item]);
+
+  return (
+    <div ref={wrapRef} className="h-full w-full">
+      {activePlay && amkFrames && amkFrames.length > 1 ? (
+        <AnimatedCardCanvas
+          frames={amkFrames}
+          playing
+          className="pixelated h-full w-full object-cover"
+        />
+      ) : activePlay && isVideo && mediaUrl ? (
+        <video
+          src={mediaUrl}
+          autoPlay
+          loop
+          muted
+          playsInline
+          className="h-full w-full object-cover"
+        />
+      ) : activePlay && isAnimatedImage && mediaUrl ? (
+        <img
+          src={mediaUrl}
+          alt={item.name}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+        />
+      ) : item.thumbnail ? (
+        <img
+          src={item.thumbnail}
+          alt={item.name}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+        />
+      ) : (
+        <div className="flex h-full w-full items-center justify-center font-mono text-xs text-white/50">
+          RAW
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface VaultViewProps {
@@ -110,6 +290,8 @@ interface VaultViewProps {
   onDeleteDeviceFile: (file: DeviceFileEntry) => Promise<void>;
   onImportLocalFiles: (files: FileList | File[]) => Promise<void>;
   onSelectLibraryItem: (item: LibraryItem) => Promise<void>;
+  onQuickUploadLibraryItem: (item: LibraryItem) => Promise<void>;
+  onOptimizeUploadLibraryItem: (item: LibraryItem) => Promise<void>;
   onRenameLibraryItem: (id: string, newName: string) => Promise<void>;
   onDeleteLibraryItem: (id: string) => Promise<void>;
   onExportLibraryItem: (item: LibraryItem) => void;
@@ -138,6 +320,8 @@ export function VaultView({
   onDeleteDeviceFile,
   onImportLocalFiles,
   onSelectLibraryItem,
+  onQuickUploadLibraryItem,
+  onOptimizeUploadLibraryItem,
   onRenameLibraryItem,
   onDeleteLibraryItem,
   onExportLibraryItem,
@@ -145,12 +329,26 @@ export function VaultView({
 }: VaultViewProps) {
   const [tab, setTab] = useState<"device" | "library">(connected ? "device" : "library");
   const [search, setSearch] = useState("");
+  const [autoPlayCards, setAutoPlayCards] = useState<boolean>(loadVaultAutoPlayPref);
+  const [hoveredCardKey, setHoveredCardKey] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [pendingDeleteDevice, setPendingDeleteDevice] = useState<DeviceFileEntry | null>(null);
   const [pendingDeleteLocal, setPendingDeleteLocal] = useState<LibraryItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const toggleAutoPlayCards = () => {
+    setAutoPlayCards((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(STORAGE_VAULT_AUTOPLAY, String(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
 
   const totalDeviceBytes = useMemo(
     () => deviceFiles.reduce((sum, f) => sum + f.size, 0),
@@ -227,6 +425,30 @@ export function VaultView({
             )}
             {connected && animDeviceFiles.length > 0 && (
               <>
+                <AppTooltip
+                  content={
+                    autoPlayCards
+                      ? "当前动图全部自动播放；点击暂停省电，暂停后鼠标悬停卡片可自动播放"
+                      : "当前动图已暂停（悬停卡片自动播放）；点击开启全部自动播放"
+                  }
+                  side="bottom"
+                >
+                  <GlassButton
+                    material="tinted"
+                    size="sm"
+                    onClick={toggleAutoPlayCards}
+                    icon={autoPlayCards ? <Pause /> : <Play />}
+                    iconPosition="start"
+                    className={
+                      autoPlayCards
+                        ? "bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                        : "bg-amber-500/15 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200"
+                    }
+                  >
+                    {autoPlayCards ? "暂停动图" : "悬停播放"}
+                  </GlassButton>
+                </AppTooltip>
+
                 {largestDeviceFile && (
                   <AppTooltip
                     content={`智能分析并瘦身最大文件 ${largestDeviceFile.name}（${formatBytes(largestDeviceFile.size)}），忙碌时自动加入队列`}
@@ -307,7 +529,32 @@ export function VaultView({
             )}
           </div>
         ) : (
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {libraryItems.length > 0 && (
+              <AppTooltip
+                content={
+                  autoPlayCards
+                    ? "当前动图全部自动播放；点击暂停省电，暂停后鼠标悬停卡片可自动播放"
+                    : "当前动图已暂停（悬停卡片自动播放）；点击开启全部自动播放"
+                }
+                side="bottom"
+              >
+                <GlassButton
+                  material="tinted"
+                  size="sm"
+                  onClick={toggleAutoPlayCards}
+                  icon={autoPlayCards ? <Pause /> : <Play />}
+                  iconPosition="start"
+                  className={
+                    autoPlayCards
+                      ? "bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                      : "bg-amber-500/15 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200"
+                  }
+                >
+                  {autoPlayCards ? "暂停动图" : "悬停播放"}
+                </GlassButton>
+              </AppTooltip>
+            )}
             <GlassInput
               size="sm"
               value={search}
@@ -320,7 +567,6 @@ export function VaultView({
             <GlassButton
               material="tinted"
               size="sm"
-              disabled={isBusy}
               onClick={() => fileInputRef.current?.click()}
               icon={<FileUp />}
               iconPosition="start"
@@ -404,9 +650,16 @@ export function VaultView({
                     preview?.contentHash && libraryHashSet.has(preview.contentHash),
                   );
 
+                  const cardHoverId = `dev:${key}`;
+                  const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
+
                   return (
                     <div
                       key={`${file.index}-${file.name}`}
+                      onMouseEnter={() => setHoveredCardKey(cardHoverId)}
+                      onMouseLeave={() =>
+                        setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
+                      }
                       onClick={() => {
                         void onOpenDeviceFileInStudio(file);
                       }}
@@ -414,7 +667,7 @@ export function VaultView({
                     >
                       <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
                         {hasLiveAnim ? (
-                          <AnimatedCardCanvas frames={preview.frames} />
+                          <AnimatedCardCanvas frames={preview.frames} playing={shouldPlay} />
                         ) : hasCover && preview?.thumbnail ? (
                           <img
                             src={preview.thumbnail}
@@ -605,102 +858,134 @@ export function VaultView({
           </div>
         ) : (
           <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
-            {filteredLibrary.map((item) => (
-              <div
-                key={item.id}
-                onClick={() => {
-                  if (editingId !== item.id) void onSelectLibraryItem(item);
-                }}
-                className="group cursor-pointer"
-              >
-                <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
-                  {item.thumbnail ? (
-                    <img
-                      src={item.thumbnail}
-                      alt={item.name}
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                    />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center font-mono text-xs text-white/50">
-                      RAW
-                    </div>
-                  )}
-                  {item.isPreset && (
-                    <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
-                      已调参
-                    </span>
-                  )}
-                  <div
-                    className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GlassButtonGroup
-                      size="sm"
-                      aria-label="素材操作"
-                      className="bg-black/70 text-white"
+            {filteredLibrary.map((item) => {
+              const cardHoverId = `lib:${item.id}`;
+              const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
+
+              return (
+                <div
+                  key={item.id}
+                  onMouseEnter={() => setHoveredCardKey(cardHoverId)}
+                  onMouseLeave={() =>
+                    setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
+                  }
+                  onClick={() => {
+                    if (editingId !== item.id) void onSelectLibraryItem(item);
+                  }}
+                  className="group cursor-pointer"
+                >
+                  <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+                    <LibraryCardPreview item={item} playing={shouldPlay} />
+
+                    {item.isPreset && (
+                      <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
+                        已调参
+                      </span>
+                    )}
+
+                    {/* Uniform circular hover actions matching Flash Gallery */}
+                    <div
+                      className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                      onClick={(e) => e.stopPropagation()}
                     >
+                      <AppTooltip
+                        content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
+                        side="top"
+                      >
+                        <button
+                          type="button"
+                          aria-label="一键优化上传键盘"
+                          onClick={() => void onQuickUploadLibraryItem(item)}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                        >
+                          <Upload className="h-3 w-3" />
+                        </button>
+                      </AppTooltip>
+
+                      <AppTooltip
+                        content="瘦身对比调参后上传键盘（免进编辑页，支持排队）"
+                        side="top"
+                      >
+                        <button
+                          type="button"
+                          aria-label="瘦身预览后上传"
+                          onClick={() => void onOptimizeUploadLibraryItem(item)}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                        </button>
+                      </AppTooltip>
+
                       <AppTooltip content="重命名" side="top">
-                        <GlassButtonGroupItem
+                        <button
+                          type="button"
                           aria-label="重命名"
                           onClick={() => {
                             setEditingId(item.id);
                             setEditingName(item.name);
                           }}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
                         >
-                          <Pencil />
-                        </GlassButtonGroupItem>
+                          <Pencil className="h-3 w-3" />
+                        </button>
                       </AppTooltip>
+
                       <AppTooltip content="导出 .mxa" side="top">
-                        <GlassButtonGroupItem
+                        <button
+                          type="button"
                           aria-label="导出 MXA"
                           onClick={() => onExportLibraryItem(item)}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
                         >
-                          <Download />
-                        </GlassButtonGroupItem>
+                          <Download className="h-3 w-3" />
+                        </button>
                       </AppTooltip>
+
                       <AppTooltip content="删除" side="top">
-                        <GlassButtonGroupItem
+                        <button
+                          type="button"
                           aria-label="删除"
                           onClick={() => setPendingDeleteLocal(item)}
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
                         >
-                          <Trash2 className="text-red-400" />
-                        </GlassButtonGroupItem>
+                          <Trash2 className="h-3 w-3" />
+                        </button>
                       </AppTooltip>
-                    </GlassButtonGroup>
+                    </div>
                   </div>
-                </div>
 
-                <div className="mt-1.5 px-0.5">
-                  {editingId === item.id ? (
-                    <input
-                      autoFocus
-                      value={editingName}
-                      onClick={(e) => e.stopPropagation()}
-                      onChange={(e) => setEditingName(e.target.value)}
-                      onBlur={() => void commitRename(item.id)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void commitRename(item.id);
-                        if (e.key === "Escape") setEditingId(null);
-                      }}
-                      className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
-                    />
-                  ) : (
-                    <AppTooltip content={item.name} side="bottom">
-                      <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
-                        {item.name}
-                      </div>
-                    </AppTooltip>
-                  )}
-                  <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
-                    <span>
-                      {item.originalW}×{item.originalH}
-                      {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
-                    </span>
-                    <span>{formatBytes(item.size)}</span>
+                  <div className="mt-1.5 px-0.5">
+                    {editingId === item.id ? (
+                      <input
+                        autoFocus
+                        value={editingName}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => setEditingName(e.target.value)}
+                        onBlur={() => void commitRename(item.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void commitRename(item.id);
+                          if (e.key === "Escape") setEditingId(null);
+                        }}
+                        className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
+                      />
+                    ) : (
+                      <AppTooltip content={item.name} side="bottom">
+                        <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                          {item.name}
+                        </div>
+                      </AppTooltip>
+                    )}
+                    <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
+                      <span>
+                        {item.originalW}×{item.originalH}
+                        {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
+                      </span>
+                      <span>{formatBytes(item.size)}</span>
+                    </div>
                   </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

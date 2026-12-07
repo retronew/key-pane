@@ -36,6 +36,7 @@ import {
   triggerDownload,
   unpackMxaArchive,
 } from "@/lib/amkCodec";
+import { optimizeAmkFrames } from "@/lib/flashOptimizer";
 import { computeBytesHash } from "@/lib/hash";
 import { optimizerWorker } from "@/lib/optimizerWorkerClient";
 import { onWasmOptimizerReady } from "@/lib/wasmOptimizer";
@@ -1622,18 +1623,275 @@ export function App() {
     );
   };
 
+  const resolveLibraryTargetFileName = useCallback((item: LibraryItem): string => {
+    const rawStem = item.name.replace(/\.[^.]+$/, "");
+    const asciiStem = rawStem.replace(/[^a-zA-Z0-9_-]/g, "").toUpperCase();
+    const existingNames = new Set(deviceFilesRef.current.map((f) => f.name.toUpperCase()));
+    if (asciiStem.length >= 2 && asciiStem.length <= 8) {
+      const candidate = sanitizeDosFileName(`${asciiStem}.CRS`);
+      if (!existingNames.has(candidate.toUpperCase())) {
+        return candidate;
+      }
+    }
+    let generated = generateAutoFileName("L");
+    for (let i = 0; i < 6 && existingNames.has(generated.toUpperCase()); i++) {
+      generated = generateAutoFileName("L");
+    }
+    return generated;
+  }, []);
+
+  const prepareLibraryItemForHardware = useCallback(
+    async (item: LibraryItem): Promise<{
+      frames: DecodedFrame[];
+      unoptimizedBytes: number;
+      targetFileName: string;
+      speed: number;
+      dither: boolean;
+    }> => {
+      const bytes =
+        item.originalBuffer instanceof Uint8Array
+          ? item.originalBuffer
+          : new Uint8Array(item.originalBuffer);
+      const decoded = await decodeMediaBuffer(bytes, item.type);
+      const { width, height } = screenSpec;
+      const bp = item.blueprint;
+
+      let hwFrames: DecodedFrame[];
+      if (!bp && decoded.mediaType === "amk_bin" && decoded.width === width && decoded.height === height) {
+        hwFrames = decoded.frames;
+      } else {
+        const visual = bp
+          ? {
+              fitMode: bp.fitMode ?? ("cover" as const),
+              cropX: bp.cropX,
+              cropY: bp.cropY,
+              cropScale: bp.cropScale,
+              cropScaleY: bp.cropScaleY,
+              rotation: bp.rotation ?? 0,
+              brightness: bp.animBrightness,
+              contrast: bp.animContrast ?? 100,
+              invert: bp.animInverted,
+              pixelated: bp.pixelated ?? false,
+              dither: bp.dither ?? false,
+              bgColor: bp.bgColor ?? "#000000",
+            }
+          : {
+              fitMode: "cover" as const,
+              cropX: 0,
+              cropY: 0,
+              cropScale: computeFitScale(decoded.width, decoded.height, screenSpec, "cover"),
+              cropScaleY: undefined,
+              rotation: 0,
+              brightness: 100,
+              contrast: 100,
+              invert: false,
+              pixelated: false,
+              dither: false,
+              bgColor: "#000000",
+            };
+
+        const rendered = await renderStudioBaseFrames(decoded.frames, screenSpec, visual, () => false);
+        if (!rendered || rendered.previewImages.length === 0) {
+          throw new Error("素材渲染失败");
+        }
+        hwFrames = rendered.previewImages.map((imageData, i) => ({
+          delay: rendered.baseDelays[i] || 100,
+          imageData,
+        }));
+      }
+
+      const unoptimizedBytes = 20 + hwFrames.length * (2 + width * height * 2);
+      return {
+        frames: hwFrames,
+        unoptimizedBytes,
+        targetFileName: resolveLibraryTargetFileName(item),
+        speed: bp?.animSpeed ?? 1,
+        dither: bp?.dither ?? false,
+      };
+    },
+    [resolveLibraryTargetFileName, screenSpec],
+  );
+
+  const enqueueDirectBinaryUpload = useCallback(
+    (
+      safeName: string,
+      binary: Uint8Array,
+      taskLabel: string,
+      successDesc?: string,
+    ) => {
+      const binaryCopy = binary.slice();
+      enqueueHidTask(
+        taskLabel,
+        async () => {
+          const controller = new AbortController();
+          abortRef.current = controller;
+          let refreshedFiles: DeviceFileEntry[] = [];
+          await savePendingOperation({
+            kind: "upload",
+            label: `写入键盘闪存 · ${safeName}`,
+            fileName: safeName,
+            totalBytes: binaryCopy.length,
+            binary: binaryCopy,
+            startedAt: Date.now(),
+          }).catch(() => {});
+
+          try {
+            await hidClient.uploadFile(safeName, binaryCopy, {
+              refreshDisplay: true,
+              onProgress: (p) => {
+                setTransfer(p);
+                recordMeasuredSpeed(p.bytesPerSec);
+              },
+              signal: controller.signal,
+            });
+
+            const dotIdx = safeName.lastIndexOf(".");
+            const uploadedEntry: DeviceFileEntry = {
+              index: deviceFilesRef.current.length,
+              name: safeName,
+              size: binaryCopy.length,
+              ext: dotIdx !== -1 ? safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
+              isSystem: false,
+            };
+            await cacheDeviceBytes(uploadedEntry, binaryCopy, true).catch(() => {});
+
+            toast.success(`写入成功：${safeName}`, {
+              description:
+                successDesc || "AMK 固件需重新插拔 USB（或键盘切屏）后生效，已开启自动连回",
+            });
+            refreshedFiles = await refreshDeviceFiles(true);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg === "ABORTED") {
+              toast.warning("已安全中止写入并关闭闪存通道");
+            } else {
+              toast.error("写入失败", { description: msg });
+            }
+          } finally {
+            await clearPendingOperation().catch(() => {});
+            abortRef.current = null;
+            setTransfer(null);
+          }
+
+          if (refreshedFiles.length > 0 && taskQueueRef.current.length === 0) {
+            await scanDeviceCovers(refreshedFiles, true);
+          }
+        },
+        `upload:${safeName}`,
+      );
+    },
+    [cacheDeviceBytes, enqueueHidTask, recordMeasuredSpeed, refreshDeviceFiles, scanDeviceCovers],
+  );
+
+  const handleQuickOptimizeUploadLibraryItem = async (item: LibraryItem) => {
+    if (!hidClient.isConnected) {
+      const ok = await handleConnect(false);
+      if (!ok) return;
+    }
+
+    const loadingToastId = toast.loading(`正在智能优化：${item.name}...`);
+    try {
+      const prepared = await prepareLibraryItemForHardware(item);
+      const total = prepared.frames.length;
+      const optimized = optimizeAmkFrames(
+        prepared.frames,
+        screenSpec.width,
+        screenSpec.height,
+        screenSpec.magic,
+        prepared.unoptimizedBytes,
+        {
+          similarityThreshold: total > 1 ? 2.0 : 0,
+          targetFps: total > 24 ? 12 : total > 12 ? 15 : 0,
+          maxFrames: total > 20 ? Math.max(12, Math.round(total * 0.55)) : total,
+          autoLoopTrim: true,
+          trimStart: 0,
+          trimEnd: Math.max(0, total - 1),
+          speed: prepared.speed,
+          dither: prepared.dither,
+        },
+        measuredSpeedBpsRef.current,
+      );
+
+      toast.dismiss(loadingToastId);
+      const savedDesc =
+        optimized.savedPercent > 0
+          ? `已自动优化 ${total}F → ${optimized.outputFrameCount}F（${formatBytes(optimized.optimizedBytes)}，省 ${optimized.savedPercent}%）`
+          : `${optimized.outputFrameCount}F · ${formatBytes(optimized.optimizedBytes)}`;
+
+      if (!queueRunningRef.current && !hidClient.isBusy) {
+        toast.info(`开始写入 ${prepared.targetFileName}`, { description: savedDesc });
+      }
+      enqueueDirectBinaryUpload(
+        prepared.targetFileName,
+        optimized.binary,
+        `优化写入 · ${prepared.targetFileName}`,
+        savedDesc,
+      );
+    } catch (err) {
+      toast.dismiss(loadingToastId);
+      toast.error("优化上传失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handlePreviewOptimizeLibraryItem = async (item: LibraryItem) => {
+    const loadingToastId = toast.loading(`正在解析素材：${item.name}...`);
+    try {
+      const prepared = await prepareLibraryItemForHardware(item);
+      toast.dismiss(loadingToastId);
+      setOptimizerTarget({
+        mode: "upload",
+        sourceLabel: item.name,
+        file: {
+          index: -1,
+          name: prepared.targetFileName,
+          size: prepared.unoptimizedBytes,
+          ext: "CRS",
+          isSystem: false,
+        },
+        width: screenSpec.width,
+        height: screenSpec.height,
+        magic: screenSpec.magic,
+        frames: prepared.frames,
+      });
+    } catch (err) {
+      toast.dismiss(loadingToastId);
+      toast.error("打开优化预览失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   /**
-   * Safe in-place replacement on keyboard flash (queued cleanly if HID is busy):
-   * 1. Resolve live file index & delete old oversized file first to free flash blocks.
-   * 2. Write optimized binary under the exact same filename.
-   * 3. Update local preview cache & refresh file list.
+   * Safe in-place replacement or direct optimized upload on keyboard flash (queued cleanly if HID is busy):
    */
   const handleConfirmReplaceOptimized = async (
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
     optimizedFrames: DecodedFrame[],
   ) => {
+    const isUploadMode = optimizerTarget?.mode === "upload";
     setOptimizerTarget(null);
+
+    if (isUploadMode) {
+      if (!hidClient.isConnected) {
+        const ok = await handleConnect(false);
+        if (!ok) return;
+      }
+      const savedPct = Math.max(
+        0,
+        Math.round((1 - optimizedBinary.length / Math.max(1, file.size)) * 100),
+      );
+      enqueueDirectBinaryUpload(
+        file.name,
+        optimizedBinary,
+        `优化写入 · ${file.name}`,
+        `已优化至 ${optimizedFrames.length} 帧（${formatBytes(optimizedBinary.length)}${savedPct > 0 ? `，省 ${savedPct}%` : ""}）`,
+      );
+      return;
+    }
+
     const binaryCopy = optimizedBinary.slice();
     enqueueHidTask(
       `优化替换 · ${file.name}`,
@@ -2221,6 +2479,8 @@ export function App() {
             onDeleteDeviceFile={handleDeleteDeviceFile}
             onImportLocalFiles={handleImportLocalFiles}
             onSelectLibraryItem={handleSelectLibraryItem}
+            onQuickUploadLibraryItem={handleQuickOptimizeUploadLibraryItem}
+            onOptimizeUploadLibraryItem={handlePreviewOptimizeLibraryItem}
             onRenameLibraryItem={handleRenameLibraryItem}
             onDeleteLibraryItem={handleDeleteLibraryItem}
             onExportLibraryItem={handleExportLibraryItem}

@@ -136,6 +136,8 @@ function SyncCanvasPlayer({
 }
 
 export interface FlashOptimizerTarget {
+  mode?: "replace" | "upload";
+  sourceLabel?: string;
   file: DeviceFileEntry;
   width: number;
   height: number;
@@ -327,6 +329,7 @@ function FlashOptimizerBody({
     }
   };
 
+  const isUploadMode = target.mode === "upload";
   if (!result) return null;
 
   return (
@@ -336,10 +339,16 @@ function FlashOptimizerBody({
         <div className="min-w-0">
           <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-900 dark:text-white">
             <Sparkles className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-            <span className="truncate">闪存动画智能瘦身 · {target.file.name}</span>
+            <span className="truncate">
+              {isUploadMode
+                ? `本地素材优化上传 · ${target.sourceLabel || target.file.name}`
+                : `闪存动画智能瘦身 · ${target.file.name}`}
+            </span>
           </GlassDialogTitle>
           <GlassDialogDescription className="mt-1 text-xs font-normal text-neutral-500 dark:text-neutral-400">
-            实时对比压缩前后效果，确认后先删旧再原名写入键盘闪存。
+            {isUploadMode
+              ? `实时对比优化前后效果，确认后直接写入键盘（目标文件 ${target.file.name}）。`
+              : "实时对比压缩前后效果，确认后先删旧再原名写入键盘闪存。"}
             {result.loopTrimmedCount > 0 && `（已无损裁掉重复循环 ${result.loopTrimmedCount} 帧）`}
           </GlassDialogDescription>
         </div>
@@ -563,9 +572,13 @@ function FlashOptimizerBody({
             }}
             className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500"
           >
-            {isBusy
-              ? `加入替换队列 (${formatBytes(result.optimizedBytes)})`
-              : `替换写入键盘 (${formatBytes(result.optimizedBytes)})`}
+            {isUploadMode
+              ? isBusy
+                ? `加入写入队列 (${formatBytes(result.optimizedBytes)})`
+                : `写入键盘 (${formatBytes(result.optimizedBytes)})`
+              : isBusy
+                ? `加入替换队列 (${formatBytes(result.optimizedBytes)})`
+                : `替换写入键盘 (${formatBytes(result.optimizedBytes)})`}
           </GlassDialogClose>
         </div>
       </div>
@@ -586,7 +599,7 @@ export function FlashOptimizerModal({
     <GlassDialog
       open={target !== null}
       onOpenChange={(open) => {
-        if (!open && !isBusy) onClose();
+        if (!open) onClose();
       }}
     >
       <GlassDialogContent
