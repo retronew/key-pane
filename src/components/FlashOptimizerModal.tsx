@@ -442,8 +442,8 @@ function FlashOptimizerBody({
     <>
       {/* Header */}
       <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-900 dark:text-white">
+        <div className="min-w-0 flex-1">
+          <GlassDialogTitle className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-900 dark:text-white">
             <Sparkles className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
             <span className="truncate">
               {isUploadMode

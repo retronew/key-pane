@@ -1294,7 +1294,7 @@ export function VaultView({
                         onClick={() => {
                           if (editingId !== item.id) void onSelectLibraryItem(item);
                         }}
-                        className="group cursor-pointer"
+                        className="group min-w-0 cursor-pointer"
                       >
                         <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
                           <LibraryCardPreview item={item} playing={shouldPlay} />
@@ -1424,15 +1424,19 @@ export function VaultView({
                               className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
                             />
                           ) : (
-                            <AppTooltip content={item.name} side="bottom">
-                              <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                            <AppTooltip content={item.name} side="bottom" className="w-full min-w-0">
+                              <div className="w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
                                 {item.name}
                               </div>
                             </AppTooltip>
                           )}
                           {item.optimizeSummary && (
-                            <AppTooltip content={item.optimizeSummary} side="bottom">
-                              <div className="mt-0.5 truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                            <AppTooltip
+                              content={item.optimizeSummary}
+                              side="bottom"
+                              className="w-full min-w-0"
+                            >
+                              <div className="mt-0.5 w-full truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
                                 {item.optimizeSummary}
                               </div>
                             </AppTooltip>
@@ -1462,7 +1466,7 @@ export function VaultView({
                     <div
                       key={`folder:${group.key}`}
                       onClick={() => setOpenFolderKey(group.key)}
-                      className="group cursor-pointer"
+                      className="group min-w-0 cursor-pointer"
                     >
                       <div className="relative aspect-square w-full">
                         {/* Folder Backplate + Top-Left Folder Ear Tab */}
@@ -1545,11 +1549,15 @@ export function VaultView({
                         </div>
                       </div>
 
-                      <div className="mt-1.5 px-0.5">
-                        <AppTooltip content={`${group.title}（点击展开分组文件夹）`} side="bottom">
-                          <div className="flex items-center gap-1">
+                      <div className="mt-1.5 min-w-0 px-0.5">
+                        <AppTooltip
+                          content={`${group.title}（点击展开分组文件夹）`}
+                          side="bottom"
+                          className="w-full min-w-0"
+                        >
+                          <div className="flex w-full min-w-0 items-center gap-1">
                             <FolderOpen className="h-3 w-3 shrink-0 text-blue-600 dark:text-blue-400" />
-                            <span className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                            <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-neutral-900 dark:text-white">
                               {group.title}
                             </span>
                           </div>
@@ -1708,15 +1716,19 @@ export function VaultView({
                             className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
                           />
                         ) : (
-                          <AppTooltip content={item.name} side="bottom">
-                            <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                          <AppTooltip content={item.name} side="bottom" className="w-full min-w-0">
+                            <div className="w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
                               {item.name}
                             </div>
                           </AppTooltip>
                         )}
                         {item.optimizeSummary && (
-                          <AppTooltip content={item.optimizeSummary} side="bottom">
-                            <div className="mt-0.5 truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                          <AppTooltip
+                            content={item.optimizeSummary}
+                            side="bottom"
+                            className="w-full min-w-0"
+                          >
+                            <div className="mt-0.5 w-full truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
                               {item.optimizeSummary}
                             </div>
                           </AppTooltip>
@@ -1747,11 +1759,13 @@ export function VaultView({
           {displayFolder && (
             <>
               <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-950 dark:text-white">
+                <div className="min-w-0 flex-1">
+                  <GlassDialogTitle className="flex min-w-0 items-center gap-2 text-sm font-medium text-neutral-950 dark:text-white">
                     <Layers className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-                    <span className="truncate">{displayFolder.title}</span>
-                    <span className="rounded-full bg-black/[0.06] px-2 py-0.5 font-mono text-[10px] font-normal text-neutral-600 dark:bg-white/[0.1] dark:text-neutral-300">
+                    <AppTooltip content={displayFolder.title} side="bottom" className="min-w-0 max-w-full">
+                      <span className="block truncate">{displayFolder.title}</span>
+                    </AppTooltip>
+                    <span className="shrink-0 rounded-full bg-black/[0.06] px-2 py-0.5 font-mono text-[10px] font-normal text-neutral-600 dark:bg-white/[0.1] dark:text-neutral-300">
                       {displayFolder.items.length} 项
                     </span>
                   </GlassDialogTitle>
@@ -1784,7 +1798,7 @@ export function VaultView({
                         setOpenFolderKey(null);
                         void onSelectLibraryItem(item);
                       }}
-                      className="group cursor-pointer"
+                      className="group min-w-0 cursor-pointer"
                     >
                       <div
                         className={`relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 ${
@@ -1877,16 +1891,22 @@ export function VaultView({
                         </div>
                       </div>
 
-                      <div className="mt-1.5 space-y-0.5 px-0.5">
-                        <AppTooltip content={item.name} side="bottom">
-                          <div className="truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                      <div className="mt-1.5 min-w-0 space-y-0.5 px-0.5">
+                        <AppTooltip content={item.name} side="bottom" className="w-full min-w-0">
+                          <div className="w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
                             {item.name}
                           </div>
                         </AppTooltip>
                         {item.optimizeSummary ? (
-                          <div className="truncate font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
-                            {item.optimizeSummary}
-                          </div>
+                          <AppTooltip
+                            content={item.optimizeSummary}
+                            side="bottom"
+                            className="w-full min-w-0"
+                          >
+                            <div className="w-full truncate font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                              {item.optimizeSummary}
+                            </div>
+                          </AppTooltip>
                         ) : isOriginal ? (
                           <div className="text-[10px] text-blue-600 dark:text-blue-400">
                             原始素材
