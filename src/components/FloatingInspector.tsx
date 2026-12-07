@@ -459,12 +459,12 @@ export function FloatingInspector({
         <GlassActionButton
           material="tinted"
           size="md"
-          disabled={!hasMedia || isBusy || !stats}
+          disabled={!hasMedia || !stats}
           onAction={onUploadOrConnect}
-          pendingLabel={connected ? "正在写入..." : "连接中..."}
-          successLabel="写入完成"
+          pendingLabel={connected ? (isBusy ? "正在加入队列..." : "正在写入...") : "连接中..."}
+          successLabel={isBusy ? "已加入队列" : "写入完成"}
           errorLabel="重试写入"
-          resetAfter={2200}
+          resetAfter={1800}
           resetKey={uploadResetKey}
           icon={<Upload />}
           className="w-full bg-blue-600 text-white"
@@ -472,7 +472,9 @@ export function FloatingInspector({
           {!connected
             ? "连接并写入键盘"
             : stats
-              ? `写入键盘 · ${formatBytes(stats.totalBytes)}`
+              ? isBusy
+                ? `加入写入队列 · ${formatBytes(stats.totalBytes)}`
+                : `写入键盘 · ${formatBytes(stats.totalBytes)}`
               : "写入键盘闪存"}
         </GlassActionButton>
 

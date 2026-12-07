@@ -229,13 +229,13 @@ export function VaultView({
               <>
                 {largestDeviceFile && (
                   <AppTooltip
-                    content={`智能分析并瘦身最大文件 ${largestDeviceFile.name}（${formatBytes(largestDeviceFile.size)}），支持前后实时对比与原名替换`}
+                    content={`智能分析并瘦身最大文件 ${largestDeviceFile.name}（${formatBytes(largestDeviceFile.size)}），忙碌时自动加入队列`}
                     side="bottom"
                   >
                     <GlassButton
                       material="tinted"
                       size="sm"
-                      disabled={isBusy || loadingFiles}
+                      disabled={loadingFiles}
                       onClick={() => void onOptimizeDeviceFile(largestDeviceFile)}
                       icon={<Sparkles />}
                       iconPosition="start"
@@ -246,11 +246,11 @@ export function VaultView({
                   </AppTooltip>
                 )}
 
-                <AppTooltip content="仅读取每个文件的第 1 帧作为缩略图封面，速度极快" side="bottom">
+                <AppTooltip content="仅读取每个文件的第 1 帧作为缩略图封面（支持排队）" side="bottom">
                   <GlassButton
                     material="tinted"
                     size="sm"
-                    disabled={isBusy || loadingFiles}
+                    disabled={loadingFiles}
                     onClick={onScanAllDeviceCovers}
                     icon={<ImageIcon />}
                     iconPosition="start"
@@ -261,13 +261,13 @@ export function VaultView({
                 </AppTooltip>
 
                 <AppTooltip
-                  content="将键盘闪存全部动画转存到本地收藏库，自动按 SHA-256 内容哈希去重"
+                  content="将键盘闪存全部动画转存到本地收藏库，自动按 SHA-256 哈希去重（支持排队）"
                   side="bottom"
                 >
                   <GlassButton
                     material="tinted"
                     size="sm"
-                    disabled={isBusy || loadingFiles}
+                    disabled={loadingFiles}
                     onClick={onSyncAllDeviceToLibrary}
                     icon={<BookmarkPlus />}
                     iconPosition="start"
@@ -277,11 +277,11 @@ export function VaultView({
                   </GlassButton>
                 </AppTooltip>
 
-                <AppTooltip content="读取全部闪存动画帧实时播放，同时自动去重转存到本地收藏库" side="bottom">
+                <AppTooltip content="读取全部闪存动画帧实时播放，同时自动去重转存本地库（支持排队）" side="bottom">
                   <GlassButton
                     material="tinted"
                     size="sm"
-                    disabled={isBusy || loadingFiles}
+                    disabled={loadingFiles}
                     onClick={onLoadAllDeviceAnimations}
                     icon={<Play />}
                     iconPosition="start"
@@ -293,11 +293,11 @@ export function VaultView({
               </>
             )}
             {connected && (
-              <AppTooltip content="刷新键盘闪存文件列表" side="bottom">
+              <AppTooltip content="刷新键盘闪存文件列表（支持排队）" side="bottom">
                 <GlassButton
                   material="tinted"
                   size="sm"
-                  disabled={isBusy || loadingFiles}
+                  disabled={loadingFiles}
                   onClick={onRefreshDeviceFiles}
                   icon={<RefreshCw className={loadingFiles ? "animate-spin" : ""} />}
                   aria-label="刷新闪存"
@@ -408,7 +408,7 @@ export function VaultView({
                     <div
                       key={`${file.index}-${file.name}`}
                       onClick={() => {
-                        if (!isBusy) void onOpenDeviceFileInStudio(file);
+                        void onOpenDeviceFileInStudio(file);
                       }}
                       className="group cursor-pointer"
                     >
@@ -452,39 +452,36 @@ export function VaultView({
                           className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <AppTooltip content="智能优化瘦身 · 前后对比并替换写入" side="top">
+                          <AppTooltip content="智能优化瘦身 · 前后对比并替换写入（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="智能优化瘦身"
-                              disabled={isBusy}
                               onClick={() => void onOptimizeDeviceFile(file)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500 disabled:opacity-40"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
                             >
                               <Sparkles className="h-3 w-3" />
                             </button>
                           </AppTooltip>
 
                           {!hasLiveAnim && (
-                            <AppTooltip content="加载完整帧播放动图" side="top">
+                            <AppTooltip content="加载完整帧播放动图（支持排队）" side="top">
                               <button
                                 type="button"
                                 aria-label="加载完整帧播放动图"
-                                disabled={isBusy}
                                 onClick={() => void onLoadSingleDeviceAnim(file)}
-                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500 disabled:opacity-40"
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
                               >
                                 <Play className="h-2.5 w-2.5 fill-current" />
                               </button>
                             </AppTooltip>
                           )}
 
-                          <AppTooltip content="载入创作台编辑" side="top">
+                          <AppTooltip content="载入创作台编辑（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="载入创作台编辑"
-                              disabled={isBusy}
                               onClick={() => void onOpenDeviceFileInStudio(file)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
                             >
                               <Eye className="h-3 w-3" />
                             </button>
@@ -494,16 +491,15 @@ export function VaultView({
                             content={
                               isArchived
                                 ? "已转存本地收藏库（SHA-256 内容已存在，自动去重）"
-                                : "转存到本地收藏库（自动按 SHA-256 哈希去重）"
+                                : "转存到本地收藏库（自动按 SHA-256 哈希去重，支持排队）"
                             }
                             side="top"
                           >
                             <button
                               type="button"
                               aria-label="转存到本地收藏库"
-                              disabled={isBusy}
                               onClick={() => void onArchiveSingleDeviceFile(file)}
-                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-white backdrop-blur-md transition-transform hover:scale-105 disabled:opacity-40 ${
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-white backdrop-blur-md transition-transform hover:scale-105 ${
                                 isArchived
                                   ? "bg-teal-600/95 hover:bg-teal-500"
                                   : "bg-black/70 hover:bg-black/90"
@@ -517,37 +513,34 @@ export function VaultView({
                             </button>
                           </AppTooltip>
 
-                          <AppTooltip content="转存标准 GIF" side="top">
+                          <AppTooltip content="转存标准 GIF（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="转存标准 GIF"
-                              disabled={isBusy}
                               onClick={() => void onExportDeviceFileGif(file)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
                             >
                               <Film className="h-3 w-3" />
                             </button>
                           </AppTooltip>
 
-                          <AppTooltip content="下载原始 .CRS" side="top">
+                          <AppTooltip content="下载原始 .CRS（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="下载原始 CRS"
-                              disabled={isBusy}
                               onClick={() => void onDownloadDeviceFileRaw(file)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
                             >
                               <Download className="h-3 w-3" />
                             </button>
                           </AppTooltip>
 
-                          <AppTooltip content="从键盘删除" side="top">
+                          <AppTooltip content="从键盘删除（支持排队）" side="top">
                             <button
                               type="button"
                               aria-label="从键盘删除"
-                              disabled={isBusy}
                               onClick={() => setPendingDeleteDevice(file)}
-                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white disabled:opacity-40"
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
                             >
                               <Trash2 className="h-3 w-3" />
                             </button>
@@ -752,7 +745,7 @@ export function VaultView({
                 }
               }}
             >
-              确认删除
+              {isBusy ? "加入删除队列" : "确认删除"}
             </GlassDialogClose>
           </GlassDialogFooter>
         </GlassDialogContent>

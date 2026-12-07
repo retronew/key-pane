@@ -12,6 +12,7 @@ import { GlassToaster, toast } from "@/components/liquid-glass/glass-toast";
 import {
   type AppTheme,
   FloatingHeader,
+  type QueueItemSummary,
   type WorkspaceView,
 } from "@/components/FloatingHeader";
 import {
@@ -75,6 +76,13 @@ import {
   type ScreenSpec,
   type TransferProgress,
 } from "@/types/screen";
+
+interface InternalQueuedTask {
+  id: string;
+  label: string;
+  dedupeKey?: string;
+  run: () => Promise<void>;
+}
 
 const PREVIEW_REF_W = 240;
 const STORAGE_LAST_DEVICE = "matrix-studio:last-device";
@@ -158,6 +166,8 @@ export function App() {
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
   const [transfer, setTransfer] = useState<TransferProgress | null>(null);
+  const [activeTask, setActiveTask] = useState<{ id: string; label: string } | null>(null);
+  const [queuedTasks, setQueuedTasks] = useState<QueueItemSummary[]>([]);
   const [measuredSpeedBps, setMeasuredSpeedBps] = useState<number>(loadMeasuredSpeedBps);
   const [wasmReadyTick, setWasmReadyTick] = useState(0);
   const [uploadResetKey, setUploadResetKey] = useState(0);
@@ -186,10 +196,18 @@ export function App() {
   const hiddenFileInputRef = useRef<HTMLInputElement | null>(null);
   // Maps SHA-256 contentHash -> library item name for instant deduplication
   const libraryHashMapRef = useRef<Map<string, string>>(new Map());
+  const deviceFilesRef = useRef<DeviceFileEntry[]>([]);
   const devicePreviewsRef = useRef<Record<string, DevicePreviewRecord>>({});
   const pendingRecoveryOpRef = useRef<PendingOperationRecord | null>(null);
+  const taskQueueRef = useRef<InternalQueuedTask[]>([]);
+  const activeTaskRef = useRef<InternalQueuedTask | null>(null);
+  const queueRunningRef = useRef(false);
   const autoReconnectRef = useRef(autoReconnect);
   const manualDisconnectRef = useRef(false);
+
+  useEffect(() => {
+    deviceFilesRef.current = deviceFiles;
+  }, [deviceFiles]);
 
   useEffect(() => {
     devicePreviewsRef.current = devicePreviews;
@@ -214,8 +232,106 @@ export function App() {
       transfer.phase === "transferring" ||
       transfer.phase === "closing");
 
+  const isQueueBusy = isTransferring || activeTask !== null || queuedTasks.length > 0;
+
   const isOperationActive =
-    isTransferring || batchStatus !== null || decodingPercent !== null;
+    isQueueBusy || batchStatus !== null || decodingPercent !== null;
+
+  const syncQueueState = useCallback(() => {
+    setQueuedTasks(taskQueueRef.current.map((t) => ({ id: t.id, label: t.label })));
+  }, []);
+
+  const drainHidQueue = useCallback(async () => {
+    if (queueRunningRef.current) return;
+    queueRunningRef.current = true;
+    try {
+      while (taskQueueRef.current.length > 0) {
+        if (!hidClient.isConnected) {
+          taskQueueRef.current = [];
+          syncQueueState();
+          break;
+        }
+        const next = taskQueueRef.current.shift();
+        if (!next) break;
+        activeTaskRef.current = next;
+        setActiveTask({ id: next.id, label: next.label });
+        syncQueueState();
+        try {
+          await next.run();
+        } catch {
+          // Individual tasks surface their own error toasts
+        } finally {
+          activeTaskRef.current = null;
+          setActiveTask(null);
+        }
+      }
+    } finally {
+      queueRunningRef.current = false;
+      activeTaskRef.current = null;
+      setActiveTask(null);
+      syncQueueState();
+    }
+  }, [syncQueueState]);
+
+  /**
+   * Queues any HID operation so concurrent clicks never lock out the UI.
+   * Deduplicates identical pending/active tasks cleanly via `dedupeKey`.
+   */
+  const enqueueHidTask = useCallback(
+    (label: string, run: () => Promise<void>, dedupeKey?: string): boolean => {
+      if (dedupeKey) {
+        if (
+          activeTaskRef.current?.dedupeKey === dedupeKey ||
+          taskQueueRef.current.some((t) => t.dedupeKey === dedupeKey)
+        ) {
+          toast.info(`「${label}」已在执行或排队中`);
+          return false;
+        }
+      }
+      const task: InternalQueuedTask = {
+        id: `q_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        dedupeKey,
+        run,
+      };
+      const willWait = queueRunningRef.current || hidClient.isBusy;
+      taskQueueRef.current.push(task);
+      syncQueueState();
+      if (willWait) {
+        toast.info(`已加入队列（排第 ${taskQueueRef.current.length} 位）：${label}`);
+      }
+      void drainHidQueue();
+      return true;
+    },
+    [drainHidQueue, syncQueueState],
+  );
+
+  const handleCancelQueuedTask = useCallback(
+    (id: string) => {
+      const target = taskQueueRef.current.find((t) => t.id === id);
+      taskQueueRef.current = taskQueueRef.current.filter((t) => t.id !== id);
+      syncQueueState();
+      if (target) {
+        toast.info(`已取消排队任务：${target.label}`);
+      }
+    },
+    [syncQueueState],
+  );
+
+  const handleClearQueuedTasks = useCallback(() => {
+    const count = taskQueueRef.current.length;
+    taskQueueRef.current = [];
+    syncQueueState();
+    if (count > 0) {
+      toast.info(`已清空 ${count} 个等待中的队列任务`);
+    }
+  }, [syncQueueState]);
+
+  const resolveLatestDeviceFile = useCallback((file: DeviceFileEntry): DeviceFileEntry => {
+    return (
+      deviceFilesRef.current.find((f) => f.name.toUpperCase() === file.name.toUpperCase()) ?? file
+    );
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", theme === "dark");
@@ -303,6 +419,10 @@ export function App() {
       .catch(() => {});
 
     hidClient.onDisconnect(() => {
+      taskQueueRef.current = [];
+      setQueuedTasks([]);
+      activeTaskRef.current = null;
+      setActiveTask(null);
       setConnected(false);
       setDeviceName("");
       setDeviceFiles([]);
@@ -598,6 +718,9 @@ export function App() {
 
   const handleDisconnect = async () => {
     manualDisconnectRef.current = true;
+    taskQueueRef.current = [];
+    setQueuedTasks([]);
+    abortRef.current?.abort();
     await hidClient.disconnect();
     setConnected(false);
     setDeviceName("");
@@ -608,14 +731,20 @@ export function App() {
   };
 
   const handleSyncTime = async () => {
-    try {
-      await hidClient.syncDateTime();
-      toast.success("键盘辅助屏时间同步成功");
-    } catch (err) {
-      toast.error("时间同步失败", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    }
+    enqueueHidTask(
+      "同步辅助屏时间",
+      async () => {
+        try {
+          await hidClient.syncDateTime();
+          toast.success("键盘辅助屏时间同步成功");
+        } catch (err) {
+          toast.error("时间同步失败", {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+      "sync_time",
+    );
   };
 
   const loadDecodedIntoEditor = useCallback(
@@ -977,19 +1106,27 @@ export function App() {
 
   useEffect(() => {
     autoScanQueueRef.current = (files) => {
-      void scanDeviceCovers(files, true);
+      enqueueHidTask(
+        "自动扫描闪存封面",
+        () => scanDeviceCovers(files, true),
+        "scan_covers",
+      );
     };
-  }, [scanDeviceCovers]);
+  }, [enqueueHidTask, scanDeviceCovers]);
 
   const handleScanAllDeviceCovers = async () => {
-    await scanDeviceCovers(deviceFiles, false);
+    enqueueHidTask(
+      "极速扫封面",
+      () => scanDeviceCovers(deviceFilesRef.current, false),
+      "scan_covers",
+    );
   };
 
   /**
    * Batch full animation load: reads all frames for every uncached flash file so all cards animate live!
    */
-  const handleLoadAllDeviceAnimations = async (overrideFiles?: DeviceFileEntry[]) => {
-    const sourceList = overrideFiles ?? deviceFiles;
+  const runLoadAllDeviceAnimations = async (overrideFiles?: DeviceFileEntry[]) => {
+    const sourceList = overrideFiles ?? deviceFilesRef.current;
     const targets = sourceList.filter((f) => {
       if (f.isSystem) return false;
       const existing = devicePreviewsRef.current[makeDevicePreviewKey(f.name, f.size)];
@@ -1046,12 +1183,20 @@ export function App() {
     }
   };
 
+  const handleLoadAllDeviceAnimations = async () => {
+    enqueueHidTask(
+      "加载全部闪存动图",
+      () => runLoadAllDeviceAnimations(),
+      "load_all_anims",
+    );
+  };
+
   /**
    * 1-click backup of all keyboard flash animations into Local Library with SHA-256 hash deduplication.
    * Reuses already-cached full binaries without redundant HID reads!
    */
-  const handleSyncAllDeviceToLibrary = async (overrideFiles?: DeviceFileEntry[]) => {
-    const sourceList = overrideFiles ?? deviceFiles;
+  const runSyncAllDeviceToLibrary = async (overrideFiles?: DeviceFileEntry[]) => {
+    const sourceList = overrideFiles ?? deviceFilesRef.current;
     const targets = sourceList.filter((f) => !f.isSystem);
     if (targets.length === 0) {
       toast.info("键盘闪存中没有可备份的动画文件");
@@ -1140,9 +1285,17 @@ export function App() {
     }
   };
 
+  const handleSyncAllDeviceToLibrary = async () => {
+    enqueueHidTask(
+      "批量转存到本地库",
+      () => runSyncAllDeviceToLibrary(),
+      "sync_library",
+    );
+  };
+
   const handleArchiveSingleDeviceFile = async (file: DeviceFileEntry) => {
     const key = makeDevicePreviewKey(file.name, file.size);
-    const cached = devicePreviews[key];
+    const cached = devicePreviewsRef.current[key];
 
     if (cached?.isFullAnim && cached.rawBytes.length > 0) {
       const res = await archiveItemWithHashDedup(
@@ -1165,61 +1318,75 @@ export function App() {
       return;
     }
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const bytes = await hidClient.readFile(
-        file,
-        (p) => {
-          setTransfer(p);
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        controller.signal,
-      );
-      const hash = await computeBytesHash(bytes);
-      const existedName = libraryHashMapRef.current.get(hash);
-      await cacheDeviceBytes(file, bytes, true);
-      if (existedName) {
-        toast.info(`本地库已存在相同内容（${existedName}），已自动哈希去重`);
-      } else {
-        toast.success(`已转存 ${file.name} 到本地收藏库`);
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg !== "ABORTED") toast.error("转存失败", { description: msg });
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-    }
+    enqueueHidTask(
+      `转存本地库 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer(p);
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          const hash = await computeBytesHash(bytes);
+          const existedName = libraryHashMapRef.current.get(hash);
+          await cacheDeviceBytes(latest, bytes, true);
+          if (existedName) {
+            toast.info(`本地库已存在相同内容（${existedName}），已自动哈希去重`);
+          } else {
+            toast.success(`已转存 ${latest.name} 到本地收藏库`);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg !== "ABORTED") toast.error("转存失败", { description: msg });
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+        }
+      },
+      `archive:${file.name}`,
+    );
   };
 
   const handleLoadSingleDeviceAnim = async (file: DeviceFileEntry) => {
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const bytes = await hidClient.readFile(
-        file,
-        (p) => {
-          setTransfer(p);
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        controller.signal,
-      );
-      await cacheDeviceBytes(file, bytes, true);
-      toast.success(`已加载 ${file.name} 完整动图`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") toast.info("已中止加载");
-      else toast.error("读取动图失败", { description: msg });
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-    }
+    enqueueHidTask(
+      `加载动图 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer(p);
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          await cacheDeviceBytes(latest, bytes, true);
+          toast.success(`已加载 ${latest.name} 完整动图`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg === "ABORTED") toast.info("已中止加载");
+          else toast.error("读取动图失败", { description: msg });
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+        }
+      },
+      `load_anim:${file.name}`,
+    );
   };
 
   const handleOpenDeviceFileInStudio = async (file: DeviceFileEntry) => {
     const key = makeDevicePreviewKey(file.name, file.size);
-    const cached = devicePreviews[key];
+    const cached = devicePreviewsRef.current[key];
     // Instant 0ms open if full animation is already cached!
     if (cached?.isFullAnim && cached.frames.length > 0) {
       loadDecodedIntoEditor(
@@ -1234,120 +1401,146 @@ export function App() {
       return;
     }
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const bytes = await hidClient.readFile(
-        file,
-        (p) => {
-          setTransfer(p);
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        controller.signal,
-      );
+    enqueueHidTask(
+      `提取编辑 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer(p);
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
 
-      setDecodingPercent(50);
-      const record = await cacheDeviceBytes(file, bytes, true);
-      loadDecodedIntoEditor(
-        file.name,
-        bytes,
-        "amk_bin",
-        record.frames,
-        record.width,
-        record.height,
-      );
-      setTargetFileName(sanitizeDosFileName(file.name));
-      toast.success(`已载入 ${file.name}（${record.frames.length} 帧）`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") {
-        toast.info("已安全中止读取");
-      } else {
-        toast.error("读取键盘文件失败", { description: msg });
-      }
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-      setDecodingPercent(null);
-    }
+          setDecodingPercent(50);
+          const record = await cacheDeviceBytes(latest, bytes, true);
+          loadDecodedIntoEditor(
+            latest.name,
+            bytes,
+            "amk_bin",
+            record.frames,
+            record.width,
+            record.height,
+          );
+          setTargetFileName(sanitizeDosFileName(latest.name));
+          toast.success(`已载入 ${latest.name}（${record.frames.length} 帧）`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg === "ABORTED") {
+            toast.info("已安全中止读取");
+          } else {
+            toast.error("读取键盘文件失败", { description: msg });
+          }
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+          setDecodingPercent(null);
+        }
+      },
+      `open:${file.name}`,
+    );
   };
 
   const handleExportDeviceFileGif = async (file: DeviceFileEntry) => {
     const key = makeDevicePreviewKey(file.name, file.size);
-    const cached = devicePreviews[key];
-    let frames = cached?.isFullAnim ? cached.frames : null;
-
-    if (!frames) {
-      const controller = new AbortController();
-      abortRef.current = controller;
-      try {
-        const bytes = await hidClient.readFile(
-          file,
-          (p) => {
-            setTransfer(p);
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-          },
-          controller.signal,
-        );
-        const record = await cacheDeviceBytes(file, bytes, true);
-        frames = record.frames;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg !== "ABORTED") toast.error("读取文件失败", { description: msg });
-        return;
-      } finally {
-        abortRef.current = null;
-        setTransfer(null);
-      }
-    }
-
-    if (frames && frames.length > 0) {
-      const gifBytes = exportFramesToGif(frames);
+    const cached = devicePreviewsRef.current[key];
+    if (cached?.isFullAnim && cached.frames.length > 0) {
+      const gifBytes = exportFramesToGif(cached.frames);
       const base = file.name.replace(/\.[^.]+$/, "");
       triggerDownload(gifBytes, `${base}.gif`, "image/gif");
       toast.success(`已导出 ${base}.gif`);
+      return;
     }
+
+    enqueueHidTask(
+      `转存 GIF · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        let frames: DecodedFrame[] | null = null;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer(p);
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          const record = await cacheDeviceBytes(latest, bytes, true);
+          frames = record.frames;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg !== "ABORTED") toast.error("读取文件失败", { description: msg });
+          return;
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+        }
+
+        if (frames && frames.length > 0) {
+          const gifBytes = exportFramesToGif(frames);
+          const base = latest.name.replace(/\.[^.]+$/, "");
+          triggerDownload(gifBytes, `${base}.gif`, "image/gif");
+          toast.success(`已导出 ${base}.gif`);
+        }
+      },
+      `export_gif:${file.name}`,
+    );
   };
 
   const handleDownloadDeviceFileRaw = async (file: DeviceFileEntry) => {
     const key = makeDevicePreviewKey(file.name, file.size);
-    const cached = devicePreviews[key];
+    const cached = devicePreviewsRef.current[key];
     if (cached?.isFullAnim && cached.rawBytes.length === file.size) {
       triggerDownload(cached.rawBytes, file.name);
       toast.success(`已导出原始文件 ${file.name}`);
       return;
     }
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const bytes = await hidClient.readFile(
-        file,
-        (p) => {
-          setTransfer(p);
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        controller.signal,
-      );
-      await cacheDeviceBytes(file, bytes, true).catch(() => {});
-      triggerDownload(bytes, file.name);
-      toast.success(`已导出原始文件 ${file.name}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") {
-        toast.info("已中止下载");
-      } else {
-        toast.error("提取失败", { description: msg });
-      }
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-    }
+    enqueueHidTask(
+      `下载原始文件 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer(p);
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          await cacheDeviceBytes(latest, bytes, true).catch(() => {});
+          triggerDownload(bytes, latest.name);
+          toast.success(`已导出原始文件 ${latest.name}`);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg === "ABORTED") {
+            toast.info("已中止下载");
+          } else {
+            toast.error("提取失败", { description: msg });
+          }
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+        }
+      },
+      `download_raw:${file.name}`,
+    );
   };
 
   const handleOptimizeDeviceFile = async (file: DeviceFileEntry) => {
     const key = makeDevicePreviewKey(file.name, file.size);
-    const cached = devicePreviews[key];
+    const cached = devicePreviewsRef.current[key];
 
     if (cached?.isFullAnim && cached.frames.length > 0) {
       let magic: ScreenSpec["magic"] = "ANIM";
@@ -1366,40 +1559,47 @@ export function App() {
       return;
     }
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      const bytes = await hidClient.readFile(
-        file,
-        (p) => {
-          setTransfer({ ...p, message: `读取 ${file.name} 准备智能优化...` });
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        controller.signal,
-      );
-      const parsed = parseAmkBinary(bytes);
-      await cacheDeviceBytes(file, bytes, true);
-      setOptimizerTarget({
-        file,
-        width: parsed.width,
-        height: parsed.height,
-        magic: parsed.magic,
-        frames: parsed.frames,
-      });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg !== "ABORTED") {
-        toast.error("读取文件失败", { description: msg });
-      }
-    } finally {
-      abortRef.current = null;
-      setTransfer(null);
-    }
+    enqueueHidTask(
+      `读取优化 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+          const bytes = await hidClient.readFile(
+            latest,
+            (p) => {
+              setTransfer({ ...p, message: `读取 ${latest.name} 准备智能优化...` });
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            controller.signal,
+          );
+          const parsed = parseAmkBinary(bytes);
+          await cacheDeviceBytes(latest, bytes, true);
+          setOptimizerTarget({
+            file: latest,
+            width: parsed.width,
+            height: parsed.height,
+            magic: parsed.magic,
+            frames: parsed.frames,
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg !== "ABORTED") {
+            toast.error("读取文件失败", { description: msg });
+          }
+        } finally {
+          abortRef.current = null;
+          setTransfer(null);
+        }
+      },
+      `optimize_read:${file.name}`,
+    );
   };
 
   /**
-   * Safe in-place replacement on keyboard flash:
-   * 1. Delete old oversized file first to free flash blocks.
+   * Safe in-place replacement on keyboard flash (queued cleanly if HID is busy):
+   * 1. Resolve live file index & delete old oversized file first to free flash blocks.
    * 2. Write optimized binary under the exact same filename.
    * 3. Update local preview cache & refresh file list.
    */
@@ -1409,102 +1609,113 @@ export function App() {
     optimizedFrames: DecodedFrame[],
   ) => {
     setOptimizerTarget(null);
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const oldKey = makeDevicePreviewKey(file.name, file.size);
+    const binaryCopy = optimizedBinary.slice();
+    enqueueHidTask(
+      `优化替换 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        const controller = new AbortController();
+        abortRef.current = controller;
+        const oldKey = makeDevicePreviewKey(latest.name, latest.size);
 
-    try {
-      // 1. Delete old file to reclaim flash space
-      setTransfer({
-        phase: "opening",
-        direction: "upload",
-        fileName: file.name,
-        transferredBytes: 0,
-        totalBytes: optimizedBinary.length,
-        percent: 0,
-        bytesPerSec: 0,
-        etaSeconds: 0,
-        retries: 0,
-        message: `正在清理旧文件 ${file.name}...`,
-      });
-      await savePendingOperation({
-        kind: "replace_optimize",
-        label: `优化替换写入键盘闪存 · ${file.name}`,
-        fileName: file.name,
-        totalBytes: optimizedBinary.length,
-        binary: optimizedBinary,
-        startedAt: Date.now(),
-      }).catch(() => {});
+        try {
+          setTransfer({
+            phase: "opening",
+            direction: "upload",
+            fileName: latest.name,
+            transferredBytes: 0,
+            totalBytes: binaryCopy.length,
+            percent: 0,
+            bytesPerSec: 0,
+            etaSeconds: 0,
+            retries: 0,
+            message: `正在清理旧文件 ${latest.name}...`,
+          });
+          await savePendingOperation({
+            kind: "replace_optimize",
+            label: `优化替换写入键盘闪存 · ${latest.name}`,
+            fileName: latest.name,
+            totalBytes: binaryCopy.length,
+            binary: binaryCopy,
+            startedAt: Date.now(),
+          }).catch(() => {});
 
-      await hidClient.deleteFile(file.index);
-      await deleteDevicePreview(oldKey).catch(() => {});
-      setDevicePreviews((prev) => {
-        const next = { ...prev };
-        delete next[oldKey];
-        return next;
-      });
+          await hidClient.deleteFile(latest.index);
+          await deleteDevicePreview(oldKey).catch(() => {});
+          setDevicePreviews((prev) => {
+            const next = { ...prev };
+            delete next[oldKey];
+            return next;
+          });
 
-      // 2. Upload newly optimized binary with same filename
-      await hidClient.uploadFile(file.name, optimizedBinary, {
-        refreshDisplay: true,
-        onProgress: (p) => {
-          setTransfer({ ...p, message: `正在写入优化版 ${file.name}...` });
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        signal: controller.signal,
-      });
+          await hidClient.uploadFile(latest.name, binaryCopy, {
+            refreshDisplay: true,
+            onProgress: (p) => {
+              setTransfer({ ...p, message: `正在写入优化版 ${latest.name}...` });
+              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            },
+            signal: controller.signal,
+          });
 
-      // 3. Cache optimized preview immediately
-      const updatedFile: DeviceFileEntry = {
-        ...file,
-        size: optimizedBinary.length,
-      };
-      await cacheDeviceBytes(updatedFile, optimizedBinary, true);
-      const savedPct = Math.max(
-        0,
-        Math.round((1 - optimizedBinary.length / Math.max(1, file.size)) * 100),
-      );
-      toast.success(`替换写入成功：${file.name}`, {
-        description: `已优化至 ${optimizedFrames.length} 帧（体积减少 ${savedPct}%）`,
-      });
-      await refreshDeviceFiles(true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") {
-        toast.warning("已中止写入（旧文件已删除，可重新写入）");
-      } else {
-        toast.error("替换写入失败", { description: msg });
-      }
-      await refreshDeviceFiles(true);
-    } finally {
-      await clearPendingOperation().catch(() => {});
-      abortRef.current = null;
-      setTransfer(null);
-    }
+          const updatedFile: DeviceFileEntry = {
+            ...latest,
+            size: binaryCopy.length,
+          };
+          await cacheDeviceBytes(updatedFile, binaryCopy, true);
+          const savedPct = Math.max(
+            0,
+            Math.round((1 - binaryCopy.length / Math.max(1, latest.size)) * 100),
+          );
+          toast.success(`替换写入成功：${latest.name}`, {
+            description: `已优化至 ${optimizedFrames.length} 帧（体积减少 ${savedPct}%）`,
+          });
+          await refreshDeviceFiles(true);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg === "ABORTED") {
+            toast.warning("已中止写入（旧文件已删除，可重新写入）");
+          } else {
+            toast.error("替换写入失败", { description: msg });
+          }
+          await refreshDeviceFiles(true);
+        } finally {
+          await clearPendingOperation().catch(() => {});
+          abortRef.current = null;
+          setTransfer(null);
+        }
+      },
+      `replace:${file.name}`,
+    );
   };
 
   const handleDeleteDeviceFile = async (file: DeviceFileEntry) => {
-    try {
-      await hidClient.deleteFile(file.index);
-      const key = makeDevicePreviewKey(file.name, file.size);
-      setDevicePreviews((prev) => {
-        const next = { ...prev };
-        delete next[key];
-        return next;
-      });
-      await deleteDevicePreview(key).catch(() => {});
-      toast.success(`已删除 ${file.name}`);
-      await refreshDeviceFiles(true);
-    } catch (err) {
-      toast.error("删除失败", {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    }
+    enqueueHidTask(
+      `删除闪存 · ${file.name}`,
+      async () => {
+        const latest = resolveLatestDeviceFile(file);
+        try {
+          await hidClient.deleteFile(latest.index);
+          const key = makeDevicePreviewKey(latest.name, latest.size);
+          setDevicePreviews((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+          await deleteDevicePreview(key).catch(() => {});
+          toast.success(`已删除 ${latest.name}`);
+          await refreshDeviceFiles(true);
+        } catch (err) {
+          toast.error("删除失败", {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        }
+      },
+      `delete:${file.name}`,
+    );
   };
 
   const handleUploadOrConnect = async () => {
     if (!connected) {
-      // Connect without starting cover scan first so HID bus goes straight to upload
       const ok = await handleConnect(false);
       if (!ok) throw new Error("未选择设备");
     }
@@ -1512,61 +1723,85 @@ export function App() {
 
     const safeName = sanitizeDosFileName(targetFileName);
     setTargetFileName(safeName);
+    const binarySnapshot = activeCompiled.binary.slice();
 
-    const controller = new AbortController();
-    abortRef.current = controller;
-    let refreshedFiles: DeviceFileEntry[] = [];
-    await savePendingOperation({
-      kind: "upload",
-      label: `写入键盘闪存 · ${safeName}`,
-      fileName: safeName,
-      totalBytes: activeCompiled.binary.length,
-      binary: activeCompiled.binary,
-      startedAt: Date.now(),
-    }).catch(() => {});
-    try {
-      await hidClient.uploadFile(safeName, activeCompiled.binary, {
-        refreshDisplay: true,
-        onProgress: (p) => {
-          setTransfer(p);
-          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
-        },
-        signal: controller.signal,
-      });
+    const executeUpload = async () => {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      let refreshedFiles: DeviceFileEntry[] = [];
+      await savePendingOperation({
+        kind: "upload",
+        label: `写入键盘闪存 · ${safeName}`,
+        fileName: safeName,
+        totalBytes: binarySnapshot.length,
+        binary: binarySnapshot,
+        startedAt: Date.now(),
+      }).catch(() => {});
+      try {
+        await hidClient.uploadFile(safeName, binarySnapshot, {
+          refreshDisplay: true,
+          onProgress: (p) => {
+            setTransfer(p);
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          signal: controller.signal,
+        });
 
-      // Immediately cache the uploaded binary (0ms HID wait) so it shows live animation right away!
-      const dotIdx = safeName.lastIndexOf(".");
-      const uploadedEntry: DeviceFileEntry = {
-        index: deviceFiles.length,
-        name: safeName,
-        size: activeCompiled.binary.length,
-        ext: dotIdx !== -1 ? safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
-        isSystem: false,
-      };
-      await cacheDeviceBytes(uploadedEntry, activeCompiled.binary, true).catch(() => {});
+        const dotIdx = safeName.lastIndexOf(".");
+        const uploadedEntry: DeviceFileEntry = {
+          index: deviceFilesRef.current.length,
+          name: safeName,
+          size: binarySnapshot.length,
+          ext: dotIdx !== -1 ? safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
+          isSystem: false,
+        };
+        await cacheDeviceBytes(uploadedEntry, binarySnapshot, true).catch(() => {});
 
-      toast.success(`写入成功：${safeName}`, {
-        description: "AMK 固件需重新插拔 USB（或键盘切屏）后生效，已开启自动连回",
-      });
-      refreshedFiles = await refreshDeviceFiles(true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg === "ABORTED") {
-        toast.warning("已安全中止写入并关闭闪存通道");
-      } else {
-        toast.error("写入失败", { description: msg });
+        toast.success(`写入成功：${safeName}`, {
+          description: "AMK 固件需重新插拔 USB（或键盘切屏）后生效，已开启自动连回",
+        });
+        refreshedFiles = await refreshDeviceFiles(true);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg === "ABORTED") {
+          toast.warning("已安全中止写入并关闭闪存通道");
+        } else {
+          toast.error("写入失败", { description: msg });
+        }
+        throw err;
+      } finally {
+        await clearPendingOperation().catch(() => {});
+        abortRef.current = null;
+        setTransfer(null);
       }
-      throw err;
-    } finally {
-      await clearPendingOperation().catch(() => {});
-      abortRef.current = null;
-      setTransfer(null);
+
+      if (refreshedFiles.length > 0 && taskQueueRef.current.length === 0) {
+        await scanDeviceCovers(refreshedFiles, true);
+      }
+    };
+
+    // If another HID task is currently running, queue cleanly and return immediately
+    if (queueRunningRef.current || hidClient.isBusy) {
+      enqueueHidTask(`写入键盘 · ${safeName}`, executeUpload, `upload:${safeName}`);
+      return;
     }
 
-    // Auto-scan any remaining uncached files on the flash after upload finishes
-    if (refreshedFiles.length > 0) {
-      void scanDeviceCovers(refreshedFiles, true);
-    }
+    // Otherwise execute directly inside queue so subsequent clicks queue right behind it
+    await new Promise<void>((resolve, reject) => {
+      const added = enqueueHidTask(
+        `写入键盘 · ${safeName}`,
+        async () => {
+          try {
+            await executeUpload();
+            resolve();
+          } catch (err) {
+            reject(err);
+          }
+        },
+        `upload:${safeName}`,
+      );
+      if (!added) resolve();
+    });
   };
 
   const handleDismissPendingOperation = async () => {
@@ -1638,11 +1873,19 @@ export function App() {
     await clearPendingOperation().catch(() => {});
     setActiveView("vault");
     if (op.kind === "scan_covers") {
-      void scanDeviceCovers(latestFiles, false);
+      enqueueHidTask("恢复扫描闪存封面", () => scanDeviceCovers(latestFiles, false), "scan_covers");
     } else if (op.kind === "load_all_anims") {
-      void handleLoadAllDeviceAnimations(latestFiles);
+      enqueueHidTask(
+        "恢复加载全部动图",
+        () => runLoadAllDeviceAnimations(latestFiles),
+        "load_all_anims",
+      );
     } else if (op.kind === "sync_library") {
-      void handleSyncAllDeviceToLibrary(latestFiles);
+      enqueueHidTask(
+        "恢复同步到本地库",
+        () => runSyncAllDeviceToLibrary(latestFiles),
+        "sync_library",
+      );
     }
   };
 
@@ -1855,8 +2098,10 @@ export function App() {
         hasAuxDisplay={hasAuxDisplay}
         screenSpec={screenSpec}
         detectedSpec={detectedSpec}
-        isBusy={isTransferring}
+        isBusy={isQueueBusy}
         transfer={transfer}
+        activeTaskLabel={activeTask?.label ?? null}
+        queuedTasks={queuedTasks}
         onConnect={async () => {
           await handleConnect();
         }}
@@ -1864,6 +2109,8 @@ export function App() {
         onSyncTime={handleSyncTime}
         onChangeSpec={handleChangeSpec}
         onCancelTransfer={() => abortRef.current?.abort()}
+        onCancelQueuedTask={handleCancelQueuedTask}
+        onClearQueue={handleClearQueuedTasks}
       />
 
       {/* Seamless Apple Pro App Layout — zero nested cards, zero outer padding bloat */}
@@ -1895,7 +2142,7 @@ export function App() {
                 theme={theme}
                 connected={connected}
                 hasMedia={sourceFrames.length > 0}
-                isBusy={isTransferring}
+                isBusy={isQueueBusy}
                 screenSpec={screenSpec}
                 settings={settings}
                 stats={activeCompiled?.stats ?? null}
@@ -1916,7 +2163,7 @@ export function App() {
         ) : (
           <VaultView
             connected={connected}
-            isBusy={isTransferring}
+            isBusy={isQueueBusy}
             deviceFiles={deviceFiles}
             devicePreviews={devicePreviews}
             loadingFiles={loadingFiles}
@@ -1926,10 +2173,16 @@ export function App() {
               await handleConnect();
             }}
             onRefreshDeviceFiles={async () => {
-              const files = await refreshDeviceFiles(false);
-              if (files.length > 0) {
-                void scanDeviceCovers(files, true);
-              }
+              enqueueHidTask(
+                "刷新闪存列表",
+                async () => {
+                  const files = await refreshDeviceFiles(false);
+                  if (files.length > 0 && taskQueueRef.current.length === 0) {
+                    await scanDeviceCovers(files, true);
+                  }
+                },
+                "refresh_files",
+              );
             }}
             onScanAllDeviceCovers={handleScanAllDeviceCovers}
             onLoadAllDeviceAnimations={handleLoadAllDeviceAnimations}
@@ -1986,7 +2239,7 @@ export function App() {
         theme={theme}
         target={optimizerTarget}
         measuredSpeedBps={measuredSpeedBps}
-        isBusy={isTransferring}
+        isBusy={isQueueBusy}
         onClose={() => setOptimizerTarget(null)}
         onConfirmReplace={handleConfirmReplaceOptimized}
       />

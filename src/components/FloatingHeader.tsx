@@ -6,6 +6,7 @@ import {
   HardDrive,
   Link2,
   Link2Off,
+  ListOrdered,
   Monitor,
   Moon,
   PlugZap,
@@ -40,6 +41,11 @@ const MAGIC_TIPS: Record<ScreenMagic, string> = {
   ABIT: "ABIT — 单色 1-bit 位图格式（适用于黑白 OLED / 辅助文本屏 BW_TEXT.ABW）",
 };
 
+export interface QueueItemSummary {
+  id: string;
+  label: string;
+}
+
 interface FloatingHeaderProps {
   theme: AppTheme;
   activeView: WorkspaceView;
@@ -57,11 +63,15 @@ interface FloatingHeaderProps {
   detectedSpec: ScreenSpec | null;
   isBusy: boolean;
   transfer: TransferProgress | null;
+  activeTaskLabel: string | null;
+  queuedTasks: QueueItemSummary[];
   onConnect: () => Promise<void>;
   onDisconnect: () => Promise<void>;
   onSyncTime: () => Promise<void>;
   onChangeSpec: (spec: ScreenSpec) => void;
   onCancelTransfer: () => void;
+  onCancelQueuedTask: (id: string) => void;
+  onClearQueue: () => void;
 }
 
 function getShortTitle(spec: ScreenSpec): string {
@@ -119,11 +129,15 @@ export function FloatingHeader({
   detectedSpec,
   isBusy,
   transfer,
+  activeTaskLabel,
+  queuedTasks,
   onConnect,
   onDisconnect,
   onSyncTime,
   onChangeSpec,
   onCancelTransfer,
+  onCancelQueuedTask,
+  onClearQueue,
 }: FloatingHeaderProps) {
   const [specOpen, setSpecOpen] = useState(false);
   const [customW, setCustomW] = useState(screenSpec.width);
@@ -350,11 +364,10 @@ export function FloatingHeader({
         {/* Right: Uniform compact 32px (sm) Glass actions with AppTooltips */}
         <div className="flex items-center gap-2">
           {connected && hasAuxDisplay && (
-            <AppTooltip content="同步电脑时间至键盘辅助屏" side="bottom">
+            <AppTooltip content="同步电脑时间至键盘辅助屏（支持排队）" side="bottom">
               <GlassButton
                 material="tinted"
                 size="sm"
-                disabled={isBusy}
                 aria-label="同步辅助屏时间"
                 onClick={onSyncTime}
                 icon={<Clock />}
@@ -429,47 +442,105 @@ export function FloatingHeader({
         </div>
       </div>
 
-      {/* Subtle Slim Transfer Progress Bar */}
-      {isTransferActive && transfer && (
-        <div className="border-t border-black/[0.05] bg-neutral-50/90 px-4 py-2 dark:border-white/[0.06] dark:bg-neutral-900/80">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="truncate font-normal text-neutral-800 dark:text-neutral-100">
-                  {transfer.message}
-                </span>
-                <div className="flex shrink-0 items-center gap-2.5 font-mono text-neutral-500 tabular-nums dark:text-neutral-400">
-                  <span>
-                    {formatBytes(transfer.transferredBytes)} / {formatBytes(transfer.totalBytes)}
+      {/* Slim Transfer Progress + Waiting Task Queue Strip */}
+      {(isTransferActive || activeTaskLabel || queuedTasks.length > 0) && (
+        <div className="space-y-2 border-t border-black/[0.05] bg-neutral-50/92 px-4 py-2 dark:border-white/[0.06] dark:bg-neutral-900/85">
+          {isTransferActive && transfer ? (
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate font-normal text-neutral-800 dark:text-neutral-100">
+                    {transfer.message}
                   </span>
-                  <span className="font-medium text-blue-600 dark:text-blue-400">
-                    {formatSpeed(transfer.bytesPerSec)}
-                  </span>
-                  <span>预计剩余 {formatEta(transfer.etaSeconds)}</span>
-                  <span className="font-medium text-neutral-900 dark:text-white">
-                    {transfer.percent.toFixed(0)}%
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2.5 font-mono text-neutral-500 tabular-nums dark:text-neutral-400">
+                    <span>
+                      {formatBytes(transfer.transferredBytes)} / {formatBytes(transfer.totalBytes)}
+                    </span>
+                    <span className="font-medium text-blue-600 dark:text-blue-400">
+                      {formatSpeed(transfer.bytesPerSec)}
+                    </span>
+                    <span>预计剩余 {formatEta(transfer.etaSeconds)}</span>
+                    <span className="font-medium text-neutral-900 dark:text-white">
+                      {transfer.percent.toFixed(0)}%
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
+                  <div
+                    className="h-full rounded-full bg-blue-600 transition-[width] duration-100 dark:bg-blue-400"
+                    style={{ width: `${Math.min(100, transfer.percent)}%` }}
+                  />
                 </div>
               </div>
-              <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-black/8 dark:bg-white/10">
-                <div
-                  className="h-full rounded-full bg-blue-600 transition-[width] duration-100 dark:bg-blue-400"
-                  style={{ width: `${Math.min(100, transfer.percent)}%` }}
-                />
-              </div>
-            </div>
 
-            <GlassButton
-              material="tinted"
-              size="sm"
-              onClick={onCancelTransfer}
-              icon={<X />}
-              iconPosition="start"
-              className="bg-red-600 text-white"
-            >
-              中止
-            </GlassButton>
-          </div>
+              <GlassButton
+                material="tinted"
+                size="sm"
+                onClick={onCancelTransfer}
+                icon={<X />}
+                iconPosition="start"
+                className="bg-red-600 text-white"
+              >
+                中止当前
+              </GlassButton>
+            </div>
+          ) : activeTaskLabel ? (
+            <div className="flex items-center justify-between gap-3 text-[11px]">
+              <span className="truncate text-neutral-700 dark:text-neutral-200">
+                正在执行：{activeTaskLabel}
+              </span>
+              <GlassButton
+                material="tinted"
+                size="sm"
+                onClick={onCancelTransfer}
+                icon={<X />}
+                iconPosition="start"
+                className="bg-red-600 text-white"
+              >
+                中止
+              </GlassButton>
+            </div>
+          ) : null}
+
+          {queuedTasks.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.05] pt-1.5 dark:border-white/[0.06]">
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-medium text-neutral-500 dark:text-neutral-400">
+                  <ListOrdered className="h-3 w-3" />
+                  <span>等待队列 ({queuedTasks.length})</span>
+                </span>
+                {queuedTasks.map((task, idx) => (
+                  <span
+                    key={task.id}
+                    className="inline-flex max-w-[220px] items-center gap-1 rounded-full border border-black/[0.08] bg-white px-2 py-0.5 text-[10.5px] font-normal text-neutral-700 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-white/10 dark:bg-neutral-800 dark:text-neutral-200"
+                  >
+                    <span className="font-mono text-[9.5px] text-neutral-400 tabular-nums">
+                      #{idx + 1}
+                    </span>
+                    <span className="truncate">{task.label}</span>
+                    <AppTooltip content={`从队列移除：${task.label}`} side="top">
+                      <button
+                        type="button"
+                        aria-label={`取消排队任务 ${task.label}`}
+                        onClick={() => onCancelQueuedTask(task.id)}
+                        className="ml-0.5 flex h-3.5 w-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full text-neutral-400 transition-colors hover:bg-red-500/15 hover:text-red-600 dark:hover:text-red-400"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </AppTooltip>
+                  </span>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={onClearQueue}
+                className="shrink-0 cursor-pointer rounded-full px-2 py-0.5 text-[10.5px] font-normal text-neutral-500 transition-colors hover:bg-black/[0.06] hover:text-neutral-900 dark:text-neutral-400 dark:hover:bg-white/[0.08] dark:hover:text-white"
+              >
+                清空队列
+              </button>
+            </div>
+          )}
         </div>
       )}
     </header>

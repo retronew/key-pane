@@ -558,13 +558,14 @@ function FlashOptimizerBody({
           </GlassDialogClose>
           <GlassDialogClose
             variant="solid"
-            disabled={isBusy}
             onClick={() => {
               void onConfirmReplace(target.file, result.binary, result.frames);
             }}
             className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500"
           >
-            替换写入键盘 ({formatBytes(result.optimizedBytes)})
+            {isBusy
+              ? `加入替换队列 (${formatBytes(result.optimizedBytes)})`
+              : `替换写入键盘 (${formatBytes(result.optimizedBytes)})`}
           </GlassDialogClose>
         </div>
       </div>
