@@ -4,6 +4,7 @@ import { encodeRgb565BE, packAmkBinary } from "./amkCodec";
 import {
   initWasmOptimizer,
   isWasmOptimizerReady,
+  wasmFindGoldenLoop,
   wasmOptimizeFrameSequence,
 } from "./wasmOptimizer";
 import type { ScreenMagic } from "@/types/screen";
@@ -36,9 +37,28 @@ export interface WorkerOptimizeRequest {
   dither: boolean;
 }
 
+export interface WorkerFindLoopRequest {
+  type: "findLoop";
+  reqId: number;
+  sessionId: string;
+  minLen: number;
+  maxLen: number;
+}
+
 export type WorkerInMessage =
   | ({ type: "setSession" } & WorkerSessionPayload)
-  | WorkerOptimizeRequest;
+  | WorkerOptimizeRequest
+  | WorkerFindLoopRequest;
+
+export interface WorkerFindLoopResponse {
+  type: "loopFound";
+  reqId: number;
+  sessionId: string;
+  found: boolean;
+  start: number;
+  end: number;
+  seamDiff: number;
+}
 
 export interface WorkerOptimizeResponse {
   type: "optimized";
@@ -192,5 +212,52 @@ self.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
     };
 
     self.postMessage(response, [transferable]);
+    return;
+  }
+
+  if (msg.type === "findLoop") {
+    await wasmReadyPromise;
+    const session = sessions.get(msg.sessionId);
+    if (!session || session.frameCount < 4) {
+      const emptyResp: WorkerFindLoopResponse = {
+        type: "loopFound",
+        reqId: msg.reqId,
+        sessionId: msg.sessionId,
+        found: false,
+        start: 0,
+        end: Math.max(0, (session?.frameCount ?? 1) - 1),
+        seamDiff: 0,
+      };
+      self.postMessage(emptyResp);
+      return;
+    }
+
+    const slices: Uint8Array[] = [];
+    for (let i = 0; i < session.frameCount; i++) {
+      const byteStart = i * session.frameBytes;
+      slices.push(session.packedFrames.subarray(byteStart, byteStart + session.frameBytes));
+    }
+
+    const found = wasmFindGoldenLoop(slices, session.isRgba, msg.minLen, msg.maxLen);
+    const resp: WorkerFindLoopResponse = found
+      ? {
+          type: "loopFound",
+          reqId: msg.reqId,
+          sessionId: msg.sessionId,
+          found: true,
+          start: found.start,
+          end: found.end,
+          seamDiff: found.seamDiff,
+        }
+      : {
+          type: "loopFound",
+          reqId: msg.reqId,
+          sessionId: msg.sessionId,
+          found: false,
+          start: 0,
+          end: session.frameCount - 1,
+          seamDiff: 0,
+        };
+    self.postMessage(resp);
   }
 };

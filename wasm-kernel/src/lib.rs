@@ -567,7 +567,12 @@ pub unsafe extern "C" fn optimize_frame_sequence(
             let dur_sec = (*out_delays.add(k) as f32) / 1000.0;
             let absorb_prev_err = if prev_k < 256 { seg_error[prev_k] } else { 0.0 };
             let curr_err = if k < 256 { seg_error[k] } else { 0.0 };
-            let added_err = (d_prev * 0.72 + d_next * 0.28) * (0.25 + dur_sec * 4.0);
+            // Motion-preserving VFR weighting: protect fast action bursts super-linearly
+            // while collapsing static/slow transitions first (absorbing their delay).
+            let motion_peak = if d_prev > d_next { d_prev } else { d_next };
+            let velocity_boost = 1.0 + (motion_peak * 0.06);
+            let added_err =
+                (d_prev * 0.72 + d_next * 0.28) * velocity_boost * (0.25 + dur_sec * 4.0);
             let total_cost = added_err + absorb_prev_err * 0.55 + curr_err * 0.45;
 
             if total_cost < min_cost {
@@ -614,4 +619,121 @@ pub unsafe extern "C" fn optimize_frame_sequence(
     *out_stats.add(1) = motion_pruned;
     *out_stats.add(2) = loop_trimmed;
     kept
+}
+
+/// Searches for the optimal short seamless loop `[best_start..=best_end]` inside a long animation
+/// so the user keeps full smooth FPS while dramatically shrinking total frame count & file size.
+///
+/// Writes `[best_start, best_end, seam_diff_x100]` to `out_result[0..3]`.
+/// Returns `1` if a valid sub-loop was found, `0` otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn find_best_loop_segment(
+    frames_ptr: *const u8,
+    frame_count: usize,
+    frame_bytes: usize,
+    is_rgba: u32,
+    min_len: usize,
+    max_len: usize,
+    out_result: *mut u32,
+) -> u32 {
+    if frame_count < 4 || frame_bytes == 0 {
+        return 0;
+    }
+
+    let lo = if min_len < 4 { 4 } else { min_len };
+    let hi = if max_len > frame_count {
+        frame_count
+    } else if max_len < lo {
+        lo
+    } else {
+        max_len
+    };
+    if lo > frame_count {
+        return 0;
+    }
+
+    // Precompute O(N) adjacent motion prefix sums (supports up to 512 frames on stack)
+    let cap_n = if frame_count < 512 { frame_count } else { 512 };
+    let mut prefix_motion = [0.0f32; 512];
+    let mut i = 1usize;
+    while i < cap_n {
+        let d = frame_diff_generic(frames_ptr, i - 1, i, frame_bytes, is_rgba);
+        prefix_motion[i] = prefix_motion[i - 1] + d;
+        i += 1;
+    }
+
+    let total_avg_motion = if cap_n > 1 {
+        prefix_motion[cap_n - 1] / ((cap_n - 1) as f32)
+    } else {
+        0.0
+    };
+    let min_lively_motion = total_avg_motion * 0.25;
+
+    // Stride start positions on very long animations so total pair checks stay < ~2500 (< 4ms)
+    let start_stride = if cap_n > 140 {
+        3
+    } else if cap_n > 75 {
+        2
+    } else {
+        1
+    };
+    let target_len = ((lo + hi) as f32) * 0.5;
+    let hi_f = hi as f32;
+
+    let mut best_score = f32::INFINITY;
+    let mut best_start = 0usize;
+    let mut best_end = if hi - 1 < cap_n { hi - 1 } else { cap_n - 1 };
+    let mut best_seam = 0.0f32;
+
+    let mut s = 0usize;
+    while s + lo <= cap_n {
+        let max_e = if s + hi <= cap_n { s + hi - 1 } else { cap_n - 1 };
+        let mut e = s + lo - 1;
+        while e <= max_e {
+            let len = e - s + 1;
+            let avg_step = (prefix_motion[e] - prefix_motion[s]) / ((len - 1) as f32);
+
+            // Skip completely frozen segments when the animation has real motion elsewhere
+            if total_avg_motion > 0.5 && avg_step < min_lively_motion {
+                e += 1;
+                continue;
+            }
+
+            let seam = frame_diff_generic(frames_ptr, e, s, frame_bytes, is_rgba);
+            let seam_excess = if seam > avg_step * 0.9 {
+                seam - avg_step * 0.9
+            } else {
+                0.0
+            };
+
+            let len_dist = if (len as f32) > target_len {
+                (len as f32) - target_len
+            } else {
+                target_len - (len as f32)
+            };
+            let len_penalty = (len_dist / hi_f) * 0.65;
+            let motion_bonus = if avg_step < 12.0 { avg_step } else { 12.0 } * 0.08;
+            let natural_loop_bonus = if seam <= avg_step * 1.15 && avg_step > 0.4 {
+                -0.85
+            } else {
+                0.0
+            };
+
+            let score = seam * 0.45 + seam_excess * 1.15 + len_penalty - motion_bonus + natural_loop_bonus;
+
+            if score < best_score {
+                best_score = score;
+                best_start = s;
+                best_end = e;
+                best_seam = seam;
+            }
+            e += 1;
+        }
+        s += start_stride;
+    }
+
+    *out_result.add(0) = best_start as u32;
+    *out_result.add(1) = best_end as u32;
+    *out_result.add(2) = ((best_seam * 100.0) + 0.5) as u32;
+    1
 }

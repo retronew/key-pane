@@ -2458,6 +2458,35 @@ export function App() {
     toast.success(`已导出全部 ${libraryItems.length} 个素材 (.mxal)`);
   };
 
+  const handleFindStudioGoldenLoop = useCallback(async () => {
+    const total = sourceFrames.length;
+    if (total < 8) {
+      toast.info("当前素材帧数较少，无需截取短循环");
+      return;
+    }
+    const minLen = Math.max(6, Math.min(10, Math.round(total * 0.2)));
+    const maxLen = Math.max(minLen + 2, Math.min(22, Math.round(total * 0.5)));
+    const found = await optimizerWorker.findGoldenLoop("studio", minLen, maxLen);
+    if (!found) {
+      toast.info("请稍候，画面正在完成初始化渲染");
+      return;
+    }
+    const keptLen = found.end - found.start + 1;
+    setSettings((s) => ({
+      ...s,
+      trimStart: found.start,
+      trimEnd: found.end,
+      targetFps: 0,
+      autoLoopTrim: false,
+      deduplicateFrames: true,
+      similarityThreshold: 1.5,
+      maxFrames: 255,
+    }));
+    toast.success(`已定位黄金无缝短循环：#${found.start + 1}–#${found.end + 1}`, {
+      description: `保留 ${keptLen} 帧原速高帧率（首尾衔接误差 ${found.seamDiff.toFixed(1)}%），可在底部时间轴微调`,
+    });
+  }, [sourceFrames.length]);
+
   const handleApplyFitMode = (mode: FitMode) => {
     if (!sourceSize) {
       setSettings((s) => ({ ...s, fitMode: mode }));
@@ -2677,6 +2706,7 @@ export function App() {
                 onRegenerateFileName={() => setTargetFileName(generateAutoFileName("M"))}
                 onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
                 onApplyFitMode={handleApplyFitMode}
+                onFindGoldenLoop={handleFindStudioGoldenLoop}
                 onUploadOrConnect={handleUploadOrConnect}
                 onExportCrs={handleExportCrs}
                 onExportGif={handleExportGif}

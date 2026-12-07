@@ -3,6 +3,7 @@ import {
   initWasmOptimizer,
   isWasmOptimizerReady,
   wasmEncodeRgb565BE,
+  wasmFindGoldenLoop,
   wasmOptimizeFrameSequence,
 } from "./wasmOptimizer";
 
@@ -71,5 +72,31 @@ describe("Rust WebAssembly optimizer kernel", () => {
     expect(res).not.toBeNull();
     expect(res!.indices.length).toBe(3);
     expect(res!.delays.reduce((a, b) => a + b, 0)).toBe(500);
+  });
+
+  it("locates a clean seamless short loop inside a longer non-periodic animation", () => {
+    // Intro (3 frames) + clean 8-frame sine-wave loop + outro (5 frames)
+    const frames: Uint8ClampedArray[] = [
+      makeSolidRgba(8, 8, 5, 5, 5),
+      makeSolidRgba(8, 8, 15, 25, 35),
+      makeSolidRgba(8, 8, 40, 10, 80),
+    ];
+    for (let k = 0; k < 8; k++) {
+      const v = Math.round(128 + 100 * Math.sin((k / 8) * Math.PI * 2));
+      frames.push(makeSolidRgba(8, 8, v, 60, 255 - v));
+    }
+    frames.push(
+      makeSolidRgba(8, 8, 250, 200, 10),
+      makeSolidRgba(8, 8, 220, 180, 30),
+      makeSolidRgba(8, 8, 190, 150, 60),
+      makeSolidRgba(8, 8, 160, 110, 90),
+      makeSolidRgba(8, 8, 130, 80, 120),
+    );
+
+    const found = wasmFindGoldenLoop(frames, true, 6, 10);
+    expect(found).not.toBeNull();
+    expect(found!.end - found!.start + 1).toBeGreaterThanOrEqual(6);
+    expect(found!.end - found!.start + 1).toBeLessThanOrEqual(10);
+    expect(found!.seamDiff).toBeLessThan(35);
   });
 });

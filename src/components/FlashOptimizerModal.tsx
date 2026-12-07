@@ -3,6 +3,7 @@ import {
   Download,
   Pause,
   Play,
+  Repeat2,
   Sparkles,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -199,6 +200,8 @@ function FlashOptimizerBody({
   );
   const [sessionReady, setSessionReady] = useState(false);
   const [result, setResult] = useState<FlashOptimizeResult | null>(null);
+  const [loopHint, setLoopHint] = useState<string | null>(null);
+  const [searchingLoop, setSearchingLoop] = useState(false);
 
   // Upload target frames ONCE to the background Rust Wasm Worker when modal opens
   useEffect(() => {
@@ -298,17 +301,29 @@ function FlashOptimizerBody({
   }, [sessionReady, target, options, measuredSpeedBps]);
 
   const activePreset =
-    options.similarityThreshold === 1.0 && options.targetFps === 15
-      ? "light"
-      : options.similarityThreshold === 2.5 && options.targetFps === 12
-        ? "balanced"
-        : options.similarityThreshold === 5.0 && options.targetFps === 8
-          ? "extreme"
-          : null;
+    options.similarityThreshold === 3.0 && options.targetFps === 0
+      ? "vfr"
+      : options.similarityThreshold === 1.0 && options.targetFps === 15
+        ? "light"
+        : options.similarityThreshold === 2.5 && options.targetFps === 12
+          ? "balanced"
+          : options.similarityThreshold === 5.0 && options.targetFps === 8
+            ? "extreme"
+            : null;
 
-  const applyPreset = (preset: "light" | "balanced" | "extreme") => {
+  const applyPreset = (preset: "vfr" | "light" | "balanced" | "extreme") => {
     const total = target.frames.length;
-    if (preset === "light") {
+    setLoopHint(null);
+    if (preset === "vfr") {
+      // Dynamic Variable Frame Rate: keep native high FPS during motion bursts, merge slow holds
+      setOptions((s) => ({
+        ...s,
+        similarityThreshold: 3.0,
+        targetFps: 0,
+        autoLoopTrim: true,
+        maxFrames: Math.max(10, Math.min(total, Math.round(total * 0.55))),
+      }));
+    } else if (preset === "light") {
       setOptions((s) => ({
         ...s,
         similarityThreshold: 1.0,
@@ -329,6 +344,33 @@ function FlashOptimizerBody({
         targetFps: 8,
         maxFrames: Math.max(4, Math.round(total * 0.3)),
       }));
+    }
+  };
+
+  const handleFindGoldenLoop = async () => {
+    if (frameCount < 8 || searchingLoop) return;
+    setSearchingLoop(true);
+    try {
+      const minLen = Math.max(6, Math.min(10, Math.round(frameCount * 0.2)));
+      const maxLen = Math.max(minLen + 2, Math.min(22, Math.round(frameCount * 0.5)));
+      const found = await optimizerWorker.findGoldenLoop("modal", minLen, maxLen);
+      if (found) {
+        const len = found.end - found.start + 1;
+        setOptions((s) => ({
+          ...s,
+          trimStart: found.start,
+          trimEnd: found.end,
+          targetFps: 0, // Keep full native high FPS inside the compact golden loop!
+          similarityThreshold: 1.5,
+          autoLoopTrim: false,
+          maxFrames: len,
+        }));
+        setLoopHint(
+          `黄金无缝循环 #${found.start + 1}–#${found.end + 1}（${len} 帧 · 首尾误差 ${found.seamDiff.toFixed(1)}%）`,
+        );
+      }
+    } finally {
+      setSearchingLoop(false);
     }
   };
 
@@ -434,46 +476,83 @@ function FlashOptimizerBody({
 
       {/* Clean Structured 3-Row Algorithm Tuning Panel */}
       <div className="mt-4 divide-y divide-black/[0.06] rounded-2xl bg-[#eceef2] px-4 py-1 dark:divide-white/[0.07] dark:bg-[#1e2028]">
-        {/* Row 1: Quick Presets & Target File Size */}
-        <div className="flex flex-wrap items-center justify-between gap-3 py-3">
-          <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
-            一键瘦身 / 目标体积
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
-            <GlassTabs
-              aria-label="优化档位"
-              size="sm"
-              value={activePreset}
-              onValueChange={applyPreset}
-              options={[
-                { value: "light", label: "轻度" },
-                { value: "balanced", label: "均衡" },
-                { value: "extreme", label: "极限" },
-              ]}
-            />
-            <GlassTabs
-              aria-label="目标体积上限"
-              size="sm"
-              value={
-                options.maxFrames === maxFramesForTargetKB(256, target.width, target.height)
-                  ? "256"
-                  : options.maxFrames === maxFramesForTargetKB(128, target.width, target.height)
-                    ? "128"
-                    : null
-              }
-              onValueChange={(v) => {
-                const kb = Number(v);
-                setOptions((s) => ({
-                  ...s,
-                  maxFrames: maxFramesForTargetKB(kb, target.width, target.height),
-                }));
-              }}
-              options={[
-                { value: "256", label: "≤256K" },
-                { value: "128", label: "≤128K" },
-              ]}
-            />
+        {/* Row 1: Quick Presets, Golden Loop Finder & Target File Size */}
+        <div className="space-y-2 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
+              高帧率优化 / 目标体积
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {frameCount >= 10 && (
+                <AppTooltip content="自动搜索首尾衔接最平滑的短循环片段，保留原速高帧率同时大幅减小体积">
+                  <button
+                    type="button"
+                    disabled={searchingLoop}
+                    onClick={() => void handleFindGoldenLoop()}
+                    className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-emerald-600/92 px-3 text-[11px] font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.3),0_2px_6px_rgba(5,150,105,0.28)] transition-[background-color,transform] hover:bg-emerald-500 active:scale-[0.97] disabled:opacity-60"
+                  >
+                    <Repeat2 className="h-3.5 w-3.5" />
+                    <span>{searchingLoop ? "搜索中..." : "找无缝短循环"}</span>
+                  </button>
+                </AppTooltip>
+              )}
+              <GlassTabs
+                aria-label="优化档位"
+                size="sm"
+                value={activePreset}
+                onValueChange={applyPreset}
+                options={[
+                  { value: "vfr", label: "丝滑 VFR" },
+                  { value: "light", label: "轻度" },
+                  { value: "balanced", label: "均衡" },
+                  { value: "extreme", label: "极限" },
+                ]}
+              />
+              <GlassTabs
+                aria-label="目标体积上限"
+                size="sm"
+                value={
+                  options.maxFrames === maxFramesForTargetKB(256, target.width, target.height)
+                    ? "256"
+                    : options.maxFrames === maxFramesForTargetKB(128, target.width, target.height)
+                      ? "128"
+                      : null
+                }
+                onValueChange={(v) => {
+                  const kb = Number(v);
+                  setOptions((s) => ({
+                    ...s,
+                    maxFrames: maxFramesForTargetKB(kb, target.width, target.height),
+                  }));
+                }}
+                options={[
+                  { value: "256", label: "≤256K" },
+                  { value: "128", label: "≤128K" },
+                ]}
+              />
+            </div>
           </div>
+          {loopHint && (
+            <div className="flex items-center justify-between rounded-xl bg-emerald-500/12 px-3 py-1.5 text-[11px] text-emerald-700 dark:bg-emerald-500/18 dark:text-emerald-300">
+              <span>{loopHint}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setLoopHint(null);
+                  setOptions((s) => ({
+                    ...s,
+                    trimStart: 0,
+                    trimEnd: Math.max(0, frameCount - 1),
+                    autoLoopTrim: true,
+                    maxFrames: frameCount,
+                  }));
+                }}
+                className="cursor-pointer text-[10px] underline underline-offset-2 opacity-80 hover:opacity-100"
+              >
+                恢复全段
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Row 2: Dual Crisp Sliders */}

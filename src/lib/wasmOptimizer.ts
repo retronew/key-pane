@@ -40,6 +40,21 @@ interface MatrixWasmExports extends WebAssembly.Exports {
     outDelays: number,
     outStats: number,
   ): number;
+  find_best_loop_segment(
+    framesPtr: number,
+    frameCount: number,
+    frameBytes: number,
+    isRgba: number,
+    minLen: number,
+    maxLen: number,
+    outResult: number,
+  ): number;
+}
+
+export interface WasmGoldenLoopResult {
+  start: number;
+  end: number;
+  seamDiff: number;
 }
 
 export interface WasmSequenceOptimizeResult {
@@ -224,5 +239,53 @@ export function wasmOptimizeFrameSequence(
     mergedSimilarCount: outStatsView[0],
     motionPrunedCount: outStatsView[1],
     loopTrimmedCount: outStatsView[2],
+  };
+}
+
+/**
+ * Searches for the optimal short seamless loop `[start..=end]` inside a longer animation
+ * using the Rust WebAssembly perceptual similarity kernel.
+ */
+export function wasmFindGoldenLoop(
+  frameBuffers: Array<Uint8Array | Uint8ClampedArray>,
+  isRgba: boolean,
+  minLen = 6,
+  maxLen = 22,
+): WasmGoldenLoopResult | null {
+  const w = wasmExports;
+  if (!w || frameBuffers.length < 4) return null;
+
+  const frameCount = frameBuffers.length;
+  const frameBytes = frameBuffers[0].byteLength;
+  if (frameBytes === 0) return null;
+
+  const framesTotal = frameCount * frameBytes;
+  const outResultOffset = align4(framesTotal);
+  const needed = outResultOffset + 16;
+
+  const base = w.ensure_scratch(needed);
+  if (base === 0) return null;
+
+  const memU8 = new Uint8Array(w.memory.buffer);
+  for (let i = 0; i < frameCount; i++) {
+    memU8.set(frameBuffers[i].subarray(0, frameBytes), base + i * frameBytes);
+  }
+
+  const found = w.find_best_loop_segment(
+    base,
+    frameCount,
+    frameBytes,
+    isRgba ? 1 : 0,
+    Math.max(4, Math.round(minLen)),
+    Math.min(frameCount, Math.max(4, Math.round(maxLen))),
+    base + outResultOffset,
+  );
+  if (found === 0) return null;
+
+  const resView = new Uint32Array(w.memory.buffer, base + outResultOffset, 3);
+  return {
+    start: resView[0],
+    end: resView[1],
+    seamDiff: resView[2] / 100,
   };
 }

@@ -1,17 +1,21 @@
 import type { ScreenMagic } from "@/types/screen";
 import type {
+  WorkerFindLoopRequest,
+  WorkerFindLoopResponse,
   WorkerOptimizeRequest,
   WorkerOptimizeResponse,
   WorkerSessionPayload,
 } from "./optimizer.worker";
 
 type PendingResolve = (res: WorkerOptimizeResponse | null) => void;
+type PendingLoopResolve = (res: { start: number; end: number; seamDiff: number } | null) => void;
 
 class OptimizerWorkerClient {
   private worker: Worker | null = null;
   private nextReqId = 1;
   private latestReqBySession = new Map<string, number>();
   private resolvers = new Map<number, PendingResolve>();
+  private loopResolvers = new Map<number, PendingLoopResolve>();
 
   private ensureWorker(): Worker | null {
     if (typeof Worker === "undefined") return null;
@@ -20,8 +24,20 @@ class OptimizerWorkerClient {
     this.worker = new Worker(new URL("./optimizer.worker.ts", import.meta.url), {
       type: "module",
     });
-    this.worker.onmessage = (event: MessageEvent<WorkerOptimizeResponse>) => {
+    this.worker.onmessage = (
+      event: MessageEvent<WorkerOptimizeResponse | WorkerFindLoopResponse>,
+    ) => {
       const msg = event.data;
+      if (msg.type === "loopFound") {
+        const resolve = this.loopResolvers.get(msg.reqId);
+        this.loopResolvers.delete(msg.reqId);
+        resolve?.(
+          msg.found
+            ? { start: msg.start, end: msg.end, seamDiff: msg.seamDiff }
+            : null,
+        );
+        return;
+      }
       if (msg.type !== "optimized") return;
       const resolve = this.resolvers.get(msg.reqId);
       this.resolvers.delete(msg.reqId);
@@ -95,6 +111,31 @@ class OptimizerWorkerClient {
         reqId,
         sessionId,
         ...options,
+      };
+      worker.postMessage(req);
+    });
+  }
+
+  /**
+   * Finds the optimal short seamless loop segment `[start..=end]` inside an uploaded session.
+   */
+  findGoldenLoop(
+    sessionId: string,
+    minLen = 6,
+    maxLen = 22,
+  ): Promise<{ start: number; end: number; seamDiff: number } | null> {
+    const worker = this.ensureWorker();
+    if (!worker) return Promise.resolve(null);
+
+    const reqId = this.nextReqId++;
+    return new Promise((resolve) => {
+      this.loopResolvers.set(reqId, resolve);
+      const req: WorkerFindLoopRequest = {
+        type: "findLoop",
+        reqId,
+        sessionId,
+        minLen,
+        maxLen,
       };
       worker.postMessage(req);
     });

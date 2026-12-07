@@ -3,7 +3,9 @@ import {
   Download,
   Film,
   RefreshCw,
+  Repeat2,
   Upload,
+  Zap,
 } from "lucide-react";
 import {
   GlassActionButton,
@@ -44,6 +46,7 @@ interface FloatingInspectorProps {
   onRegenerateFileName: () => void;
   onUpdateSettings: (patch: Partial<EditSettings>) => void;
   onApplyFitMode: (mode: FitMode) => void;
+  onFindGoldenLoop: () => Promise<void>;
   onUploadOrConnect: () => Promise<void>;
   onExportCrs: () => void;
   onExportGif: () => void;
@@ -69,6 +72,7 @@ export function FloatingInspector({
   onRegenerateFileName,
   onUpdateSettings,
   onApplyFitMode,
+  onFindGoldenLoop,
   onUploadOrConnect,
   onExportCrs,
   onExportGif,
@@ -234,6 +238,56 @@ export function FloatingInspector({
               color="#10b981"
             />
           </div>
+
+          {rawFrameCount >= 8 && (
+            <div className="space-y-1.5">
+              <span className="block text-[11px] text-neutral-500 dark:text-neutral-400">
+                保高帧率瘦身模式
+              </span>
+              <GlassButtonGroup
+                size="sm"
+                aria-label="保高帧率瘦身"
+                className="w-full justify-between bg-white text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+              >
+                <AppTooltip
+                  content="在长动画中自动寻找首尾最无缝的短循环区间，保留原速高帧率同时砍掉 60–80% 体积"
+                  side="top"
+                >
+                  <GlassButtonGroupItem
+                    aria-label="找无缝短循环"
+                    onClick={() => void onFindGoldenLoop()}
+                    className="flex-1"
+                  >
+                    <Repeat2 className="mr-1 text-emerald-600 dark:text-emerald-400" />
+                    <span className="text-[11px] font-normal">无缝短循环</span>
+                  </GlassButtonGroupItem>
+                </AppTooltip>
+                <GlassButtonGroupSeparator />
+                <AppTooltip
+                  content="动态变帧率：不限动作段帧率，仅合并静止/缓慢过渡帧并累加延时，兼顾丝滑与体积"
+                  side="top"
+                >
+                  <GlassButtonGroupItem
+                    aria-label="丝滑变帧率"
+                    onClick={() => {
+                      const vfrCap = Math.max(10, Math.min(rawFrameCount, Math.round(rawFrameCount * 0.55)));
+                      onUpdateSettings({
+                        targetFps: 0,
+                        deduplicateFrames: true,
+                        autoLoopTrim: true,
+                        similarityThreshold: 3.0,
+                        maxFrames: vfrCap >= maxFrameLimit ? 255 : vfrCap,
+                      });
+                    }}
+                    className="flex-1"
+                  >
+                    <Zap className="mr-1 text-blue-600 dark:text-blue-400" />
+                    <span className="text-[11px] font-normal">丝滑 VFR</span>
+                  </GlassButtonGroupItem>
+                </AppTooltip>
+              </GlassButtonGroup>
+            </div>
+          )}
 
           {rawFrameCount > 4 && (
             <div className="space-y-1.5">

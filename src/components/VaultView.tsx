@@ -2,6 +2,7 @@ import {
   Archive,
   BookmarkCheck,
   BookmarkPlus,
+  Check,
   ChevronDown,
   Download,
   Eye,
@@ -41,6 +42,7 @@ import {
   GlassPopoverTrigger,
 } from "@/components/liquid-glass/glass-popover";
 import { AppTooltip } from "@/components/ui/AppTooltip";
+import { NumberField } from "@/components/ui/NumberField";
 import { parseAmkBinary } from "@/lib/amkCodec";
 import { formatBytes } from "@/lib/format";
 import { makeDevicePreviewKey } from "@/lib/libraryDb";
@@ -355,8 +357,9 @@ export function VaultView({
 }: VaultViewProps) {
   const [tab, setTab] = useState<"device" | "library">(() => loadVaultTabPref(connected));
   const [search, setSearch] = useState("");
-  const [customCapInput, setCustomCapInput] = useState(() =>
-    flashCapacityMb > 0 ? String(flashCapacityMb) : "15",
+  const [capacityOpen, setCapacityOpen] = useState(false);
+  const [customCapMb, setCustomCapMb] = useState<number>(() =>
+    flashCapacityMb > 0 ? flashCapacityMb : 15,
   );
   const [autoPlayCards, setAutoPlayCards] = useState<boolean>(loadVaultAutoPlayPref);
   const [hoveredCardKey, setHoveredCardKey] = useState<string | null>(null);
@@ -468,81 +471,98 @@ export function VaultView({
               </span>
             )}
             {connected && !batchStatus && (
-              <GlassPopover>
-                <GlassPopoverTrigger>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setCustomCapInput(flashCapacityMb > 0 ? String(flashCapacityMb) : "15")
-                    }
-                    className={`inline-flex h-8 items-center gap-2 rounded-full border px-2.5 font-mono text-[11px] font-normal tabular-nums transition-colors ${
-                      isSpaceFull
-                        ? "border-red-500/35 bg-red-500/10 text-red-700 hover:bg-red-500/15 dark:border-red-400/35 dark:text-red-300"
-                        : isSpaceLow
-                          ? "border-amber-500/35 bg-amber-500/10 text-amber-800 hover:bg-amber-500/15 dark:border-amber-400/35 dark:text-amber-300"
-                          : "border-black/[0.08] bg-neutral-100/90 text-neutral-700 hover:bg-neutral-200/80 dark:border-white/[0.1] dark:bg-neutral-800/90 dark:text-neutral-200 dark:hover:bg-neutral-700/80"
-                    }`}
-                  >
-                    {flashCapacityBytes !== null ? (
-                      <>
-                        <span className="h-1.5 w-11 overflow-hidden rounded-full bg-black/10 dark:bg-white/15">
-                          <span
-                            className={`block h-full rounded-full transition-all ${
-                              isSpaceFull
-                                ? "bg-red-500"
-                                : isSpaceLow
-                                  ? "bg-amber-500"
-                                  : "bg-blue-600 dark:bg-blue-400"
-                            }`}
-                            style={{ width: `${Math.round(usedRatio * 100)}%` }}
-                          />
-                        </span>
-                        <span>
-                          {formatBytes(totalDeviceBytes)} / {flashCapacityMb} MB
-                        </span>
-                        <span className="text-[10px] opacity-70">
-                          {remainingBytes !== null && remainingBytes >= 0
-                            ? `剩 ${formatBytes(remainingBytes)}`
-                            : `超 ${formatBytes(Math.abs(remainingBytes ?? 0))}`}
-                        </span>
-                      </>
-                    ) : (
-                      <span>已用 {formatBytes(totalDeviceBytes)} · 不限</span>
-                    )}
-                    <ChevronDown className="h-3 w-3 opacity-60" />
-                  </button>
+              <GlassPopover
+                open={capacityOpen}
+                onOpenChange={(open) => {
+                  if (open) {
+                    setCustomCapMb(flashCapacityMb > 0 ? flashCapacityMb : 15);
+                  }
+                  setCapacityOpen(open);
+                }}
+                from="top"
+                tempo="quick"
+              >
+                <GlassPopoverTrigger className="!h-8 !gap-2 !px-3 !font-mono !text-[11px] !font-normal tabular-nums">
+                  {flashCapacityBytes !== null ? (
+                    <>
+                      <span className="h-1.5 w-10 overflow-hidden rounded-full bg-black/12 dark:bg-white/18">
+                        <span
+                          className={`block h-full rounded-full transition-all ${
+                            isSpaceFull
+                              ? "bg-red-500"
+                              : isSpaceLow
+                                ? "bg-amber-500"
+                                : "bg-blue-600 dark:bg-blue-400"
+                          }`}
+                          style={{ width: `${Math.round(usedRatio * 100)}%` }}
+                        />
+                      </span>
+                      <span
+                        className={
+                          isSpaceFull
+                            ? "font-medium text-red-600 dark:text-red-400"
+                            : isSpaceLow
+                              ? "font-medium text-amber-700 dark:text-amber-300"
+                              : "font-medium"
+                        }
+                      >
+                        {formatBytes(totalDeviceBytes)} / {flashCapacityMb} MB
+                      </span>
+                      <span className="text-[10px] opacity-65">
+                        {remainingBytes !== null && remainingBytes >= 0
+                          ? `剩 ${formatBytes(remainingBytes)}`
+                          : `超 ${formatBytes(Math.abs(remainingBytes ?? 0))}`}
+                      </span>
+                    </>
+                  ) : (
+                    <span>已用 {formatBytes(totalDeviceBytes)} · 不限</span>
+                  )}
+                  <ChevronDown
+                    className={`!size-3.5 opacity-60 transition-transform duration-150 ${capacityOpen ? "rotate-180" : ""}`}
+                  />
                 </GlassPopoverTrigger>
+
                 <GlassPopoverContent
+                  over="edge"
+                  side="bottom"
                   align="end"
-                  sideOffset={8}
-                  className="w-72 space-y-3 p-3.5 text-xs"
+                  className="!w-[316px] !p-3.5"
                 >
-                  <div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-neutral-900 dark:text-white">
-                        键盘闪存容量上限
-                      </span>
-                      <span className="max-w-[120px] truncate font-mono text-[10px] text-neutral-500 dark:text-neutral-400">
-                        {deviceName || "当前设备"}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-neutral-500 dark:text-neutral-400">
-                      AMK 协议无法自动读取总容量，按设备 VID/PID 独立记忆并在写入前拦截超限。
-                    </p>
+                  <div className="flex items-center justify-between px-0.5">
+                    <span className="text-xs font-medium text-neutral-900 dark:text-white">
+                      键盘闪存容量上限
+                    </span>
+                    <span className="max-w-[130px] truncate font-mono text-[11px] font-normal text-neutral-500 dark:text-neutral-400">
+                      {deviceName || "当前设备"}
+                    </span>
                   </div>
 
-                  {/* Live space summary */}
-                  <div className="space-y-1.5 rounded-xl bg-black/[0.04] px-3 py-2 font-mono text-[11px] tabular-nums dark:bg-white/[0.06]">
-                    <div className="flex items-center justify-between">
+                  {/* Frosted Glass Live Usage Breakdown */}
+                  <div className="space-y-2 rounded-xl bg-white/65 px-3 py-2.5 text-[11px] dark:bg-white/[0.08]">
+                    {flashCapacityBytes !== null && (
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-black/[0.09] dark:bg-white/[0.14]">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            isSpaceFull
+                              ? "bg-red-500"
+                              : isSpaceLow
+                                ? "bg-amber-500"
+                                : "bg-blue-600 dark:bg-blue-400"
+                          }`}
+                          style={{ width: `${Math.round(usedRatio * 100)}%` }}
+                        />
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between font-mono tabular-nums">
                       <span className="font-sans text-neutral-500 dark:text-neutral-400">
-                        闪存当前已用
+                        当前已用
                       </span>
-                      <span className="text-neutral-900 dark:text-white">
+                      <span className="font-medium text-neutral-900 dark:text-white">
                         {formatBytes(totalDeviceBytes)}
                       </span>
                     </div>
                     {queuedFlashDeltaBytes !== 0 && (
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between font-mono tabular-nums">
                         <span className="font-sans text-neutral-500 dark:text-neutral-400">
                           队列预计变动
                         </span>
@@ -559,9 +579,9 @@ export function VaultView({
                       </div>
                     )}
                     {remainingBytes !== null && (
-                      <div className="flex items-center justify-between border-t border-black/[0.06] pt-1.5 dark:border-white/[0.08]">
+                      <div className="flex items-center justify-between border-t border-black/[0.06] pt-1.5 font-mono tabular-nums dark:border-white/[0.08]">
                         <span className="font-sans text-neutral-500 dark:text-neutral-400">
-                          预计剩余空间
+                          预计剩余
                         </span>
                         <span
                           className={
@@ -580,81 +600,84 @@ export function VaultView({
                     )}
                   </div>
 
-                  {/* Preset capacity pills */}
-                  <div className="flex flex-wrap gap-1.5">
+                  {/* Frosted Glass Preset Tiles (matching Screen Spec Popover) */}
+                  <div className="grid grid-cols-3 gap-1.5">
                     {FLASH_CAPACITY_PRESETS_MB.map((mb) => {
-                      const active = flashCapacityMb === mb;
+                      const selected = flashCapacityMb === mb;
                       return (
                         <button
                           key={mb}
                           type="button"
                           data-glass-pick=""
                           onClick={() => {
-                            setCustomCapInput(String(mb));
+                            setCustomCapMb(mb);
                             onChangeFlashCapacityMb(mb);
+                            setCapacityOpen(false);
                           }}
-                          className={`h-7 rounded-full px-2.5 font-mono text-[11px] transition-colors ${
-                            active
-                              ? "bg-blue-600 font-medium text-white"
-                              : "bg-black/[0.06] text-neutral-700 hover:bg-black/[0.11] dark:bg-white/[0.09] dark:text-neutral-200 dark:hover:bg-white/[0.15]"
+                          className={`flex h-8 cursor-pointer items-center justify-between rounded-xl px-2.5 font-mono text-[11px] tabular-nums transition-colors ${
+                            selected
+                              ? "bg-blue-600/15 font-medium text-blue-700 ring-1 ring-blue-500/45 dark:bg-blue-500/25 dark:text-blue-300"
+                              : "bg-white/65 text-neutral-800 hover:bg-white/85 dark:bg-white/[0.08] dark:text-neutral-100 dark:hover:bg-white/[0.14]"
                           }`}
                         >
-                          {mb} MB
+                          <span>{mb} MB</span>
+                          {selected && (
+                            <Check className="h-3 w-3 shrink-0 text-blue-600 dark:text-blue-400" />
+                          )}
                         </button>
                       );
                     })}
                     <button
                       type="button"
                       data-glass-pick=""
-                      onClick={() => onChangeFlashCapacityMb(0)}
-                      className={`h-7 rounded-full px-2.5 text-[11px] transition-colors ${
+                      onClick={() => {
+                        onChangeFlashCapacityMb(0);
+                        setCapacityOpen(false);
+                      }}
+                      className={`flex h-8 cursor-pointer items-center justify-between rounded-xl px-2.5 text-[11px] transition-colors ${
                         flashCapacityMb === 0
-                          ? "bg-neutral-900 font-medium text-white dark:bg-white dark:text-neutral-950"
-                          : "bg-black/[0.06] text-neutral-700 hover:bg-black/[0.11] dark:bg-white/[0.09] dark:text-neutral-200 dark:hover:bg-white/[0.15]"
+                          ? "bg-blue-600/15 font-medium text-blue-700 ring-1 ring-blue-500/45 dark:bg-blue-500/25 dark:text-blue-300"
+                          : "bg-white/65 text-neutral-800 hover:bg-white/85 dark:bg-white/[0.08] dark:text-neutral-100 dark:hover:bg-white/[0.14]"
                       }`}
                     >
-                      不限制
+                      <span>不限制</span>
+                      {flashCapacityMb === 0 && (
+                        <Check className="h-3 w-3 shrink-0 text-blue-600 dark:text-blue-400" />
+                      )}
                     </button>
                   </div>
 
-                  {/* Custom MB input */}
-                  <div className="flex items-center gap-2">
-                    <div className="relative flex-1">
-                      <input
-                        type="number"
+                  {/* Custom Capacity with Liquid Glass NumberField + Specular Apply Pill */}
+                  <div className="border-t border-black/[0.08] pt-3 dark:border-white/[0.1]">
+                    <div className="mb-2 flex items-center justify-between text-[11px] text-neutral-600 dark:text-neutral-300">
+                      <span>自定义容量（按设备 VID/PID 记住）</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <NumberField
+                        inPopover
+                        ariaLabel="自定义闪存容量"
                         min={1}
                         max={512}
-                        step={0.5}
-                        value={customCapInput}
-                        onChange={(e) => setCustomCapInput(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            const val = Number(customCapInput);
-                            if (Number.isFinite(val) && val >= 1) {
-                              onChangeFlashCapacityMb(val);
-                            }
+                        step={1}
+                        suffix="MB"
+                        value={customCapMb}
+                        onChange={setCustomCapMb}
+                        className="flex-1"
+                      />
+                      <button
+                        type="button"
+                        data-glass-pick=""
+                        onClick={() => {
+                          if (Number.isFinite(customCapMb) && customCapMb >= 1) {
+                            onChangeFlashCapacityMb(customCapMb);
+                            setCapacityOpen(false);
                           }
                         }}
-                        placeholder="自定义容量"
-                        className="h-8 w-full rounded-full border border-black/10 bg-white/80 pr-9 pl-3 font-mono text-xs text-neutral-900 outline-none focus:border-blue-500 dark:border-white/15 dark:bg-neutral-900/80 dark:text-white"
-                      />
-                      <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 font-mono text-[10px] text-neutral-400">
-                        MB
-                      </span>
+                        className="inline-flex h-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-blue-600/92 px-3.5 text-xs font-medium text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_2px_8px_rgba(37,99,235,0.35)] transition-[background-color,transform] duration-150 hover:bg-blue-500 active:scale-[0.97]"
+                      >
+                        应用
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      data-glass-pick=""
-                      onClick={() => {
-                        const val = Number(customCapInput);
-                        if (Number.isFinite(val) && val >= 1) {
-                          onChangeFlashCapacityMb(val);
-                        }
-                      }}
-                      className="h-8 shrink-0 rounded-full bg-blue-600 px-3.5 text-xs font-medium text-white transition-colors hover:bg-blue-500"
-                    >
-                      应用
-                    </button>
                   </div>
                 </GlassPopoverContent>
               </GlassPopover>
