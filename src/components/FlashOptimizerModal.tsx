@@ -26,7 +26,12 @@ import {
 } from "@/lib/flashOptimizer";
 import { formatBytes, formatEta } from "@/lib/format";
 import { optimizerWorker } from "@/lib/optimizerWorkerClient";
-import type { DecodedFrame, DeviceFileEntry, ScreenMagic } from "@/types/screen";
+import type {
+  DecodedFrame,
+  DeviceFileEntry,
+  LibraryOptimizeMeta,
+  ScreenMagic,
+} from "@/types/screen";
 import type { AppTheme } from "./FloatingHeader";
 
 /** Crisp Apple-style range slider that renders reliably inside HTML Top-Layer dialogs. */
@@ -139,6 +144,8 @@ function SyncCanvasPlayer({
 export interface FlashOptimizerTarget {
   mode?: "replace" | "upload";
   sourceLabel?: string;
+  sourceGroupId?: string;
+  sourceGroupName?: string;
   file: DeviceFileEntry;
   width: number;
   height: number;
@@ -157,14 +164,29 @@ interface FlashOptimizerModalProps {
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
     optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
   ) => Promise<void>;
 }
 
 function createDefaultOptions(total: number): FlashOptimizeOptions {
+  // Align defaults 1:1 with the "balanced" (均衡) or "vfr" (丝滑 VFR for short anims) preset
+  // so the active preset tab is visibly highlighted the moment the dialog opens!
+  if (total <= 12) {
+    return {
+      similarityThreshold: 3.0,
+      targetFps: 0,
+      maxFrames: total,
+      autoLoopTrim: true,
+      trimStart: 0,
+      trimEnd: Math.max(0, total - 1),
+      speed: 1,
+      dither: false,
+    };
+  }
   return {
-    similarityThreshold: 2.0,
-    targetFps: total > 24 ? 12 : total > 12 ? 15 : 0,
-    maxFrames: total > 20 ? Math.max(12, Math.round(total * 0.55)) : total,
+    similarityThreshold: 2.5,
+    targetFps: 12,
+    maxFrames: Math.max(6, Math.round(total * 0.5)),
     autoLoopTrim: true,
     trimStart: 0,
     trimEnd: Math.max(0, total - 1),
@@ -183,6 +205,7 @@ interface FlashOptimizerBodyProps {
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
     optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
   ) => Promise<void>;
 }
 
@@ -688,7 +711,28 @@ function FlashOptimizerBody({
             variant="solid"
             disabled={!result}
             onClick={() => {
-              if (result) void onConfirmReplace(target.file, result.binary, result.frames);
+              if (!result) return;
+              const presetLabel = loopHint
+                ? "无缝短循环"
+                : activePreset === "vfr"
+                  ? "丝滑 VFR"
+                  : activePreset === "light"
+                    ? "轻度"
+                    : activePreset === "balanced"
+                      ? "均衡"
+                      : activePreset === "extreme"
+                        ? "极限"
+                        : "自定义优化";
+              const meta: LibraryOptimizeMeta = {
+                presetLabel,
+                similarityThreshold: options.similarityThreshold,
+                targetFps: options.targetFps,
+                maxFrames: result.outputFrameCount,
+                trimStart: options.trimStart > 0 ? options.trimStart : undefined,
+                trimEnd: options.trimEnd < frameCount - 1 ? options.trimEnd : undefined,
+                savedPercent: result.savedPercent,
+              };
+              void onConfirmReplace(target.file, result.binary, result.frames, meta);
             }}
             className="!h-9 !w-auto !bg-blue-600 !px-5 !text-xs !font-medium !text-white hover:!bg-blue-500 disabled:opacity-60"
           >

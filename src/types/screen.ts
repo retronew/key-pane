@@ -136,6 +136,16 @@ export interface LibraryBlueprint {
   bgColor?: string;
 }
 
+export interface LibraryOptimizeMeta {
+  presetLabel: string; // e.g. "均衡" | "丝滑 VFR" | "轻度" | "极限" | "无缝短循环" | "创作台调参" | "自定义"
+  similarityThreshold?: number;
+  targetFps?: number;
+  maxFrames?: number;
+  trimStart?: number;
+  trimEnd?: number;
+  savedPercent?: number;
+}
+
 export interface LibraryItem {
   id: string;
   name: string;
@@ -150,6 +160,16 @@ export interface LibraryItem {
   contentHash?: string; // SHA-256 hex digest of originalBuffer for deduplication
   isPreset?: boolean;
   blueprint?: LibraryBlueprint;
+  /** Shared group key aggregating an original media item and its optimized/preset variants */
+  groupId?: string;
+  /** Display title for the card folder group */
+  groupName?: string;
+  /** Marks this item as an optimized/derived variant rather than the original source */
+  isVariant?: boolean;
+  /** Compact human-readable tag summarizing optimization params (e.g. "均衡 · 12FPS · -64%") */
+  optimizeSummary?: string;
+  /** Structured optimization parameters for badge display and inspection */
+  optimizeMeta?: LibraryOptimizeMeta;
 }
 
 export interface EncodedAnimationStats {

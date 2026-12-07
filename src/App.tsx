@@ -75,6 +75,7 @@ import {
   type EncodedAnimationStats,
   type FitMode,
   type LibraryItem,
+  type LibraryOptimizeMeta,
   type ScreenSpec,
   type TransferProgress,
 } from "@/types/screen";
@@ -94,7 +95,48 @@ const STORAGE_LAST_DEVICE = "matrix-studio:last-device";
 const STORAGE_AUTO_RECONNECT = "matrix-studio:auto-reconnect";
 const STORAGE_MEASURED_BPS = "matrix-studio:measured-bps";
 const STORAGE_FLASH_CAPACITY_MAP = "keypane:flash-capacity-map";
+const STORAGE_ACTIVE_VIEW = "keypane:active-view";
 const DEFAULT_FLASH_CAPACITY_MB = 15;
+
+function loadActiveViewPref(): WorkspaceView {
+  try {
+    const raw = localStorage.getItem(STORAGE_ACTIVE_VIEW);
+    if (raw === "studio" || raw === "vault") return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return "studio";
+}
+
+function cleanGroupStem(name: string): string {
+  return (
+    name
+      .replace(/\.[^.]+$/, "")
+      .replace(/(?:_已调参|_优化|_均衡|_轻度|_极限|_丝滑\s*VFR|_无缝短循环|_自定义优化)+$/i, "")
+      .trim() || "未命名素材"
+  );
+}
+
+function formatOptimizeSummary(meta: LibraryOptimizeMeta, frameCount: number): string {
+  const parts: string[] = [meta.presetLabel];
+  if (meta.trimStart !== undefined && meta.trimEnd !== undefined) {
+    parts.push(`#${meta.trimStart + 1}–#${meta.trimEnd + 1}`);
+  } else if (meta.targetFps && meta.targetFps > 0) {
+    parts.push(`${meta.targetFps}FPS`);
+  } else if (meta.targetFps === 0) {
+    parts.push("原速");
+  }
+  if (meta.similarityThreshold !== undefined && meta.similarityThreshold > 0) {
+    parts.push(`${meta.similarityThreshold.toFixed(1)}%`);
+  }
+  if (frameCount > 0) {
+    parts.push(`${frameCount}F`);
+  }
+  if (meta.savedPercent && meta.savedPercent > 0) {
+    parts.push(`-${meta.savedPercent}%`);
+  }
+  return parts.join(" · ");
+}
 
 function loadFlashCapacityMap(): Record<string, number> {
   try {
@@ -186,7 +228,7 @@ function computeFitScale(
 
 export function App() {
   const [theme, setTheme] = useState<AppTheme>("light");
-  const [activeView, setActiveView] = useState<WorkspaceView>("studio");
+  const [activeView, setActiveView] = useState<WorkspaceView>(loadActiveViewPref);
 
   // Device & HID State
   const [connected, setConnected] = useState(false);
@@ -247,6 +289,7 @@ export function App() {
   const libraryHashMapRef = useRef<Map<string, string>>(new Map());
   const deviceFilesRef = useRef<DeviceFileEntry[]>([]);
   const devicePreviewsRef = useRef<Record<string, DevicePreviewRecord>>({});
+  const sourceGroupRef = useRef<{ groupId: string; groupName: string } | null>(null);
   const pendingRecoveryOpRef = useRef<PendingOperationRecord | null>(null);
   const taskQueueRef = useRef<InternalQueuedTask[]>([]);
   const activeTaskRef = useRef<InternalQueuedTask | null>(null);
@@ -265,6 +308,14 @@ export function App() {
       setMeasuredSpeedBps(bps);
     }
   }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ACTIVE_VIEW, activeView);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeView]);
 
   useEffect(() => {
     deviceFilesRef.current = deviceFiles;
@@ -1114,6 +1165,10 @@ export function App() {
   );
 
   const handleSelectLibraryItem = async (item: LibraryItem) => {
+    sourceGroupRef.current = {
+      groupId: item.groupId || item.id,
+      groupName: item.groupName || cleanGroupStem(item.name),
+    };
     setActiveView("studio");
     setDecodingPercent(0);
     try {
@@ -1931,6 +1986,40 @@ export function App() {
     ],
   );
 
+  const archiveOptimizedVariant = useCallback(
+    async (opts: {
+      binary: Uint8Array;
+      frames: DecodedFrame[];
+      width: number;
+      height: number;
+      groupId: string;
+      groupName: string;
+      meta: LibraryOptimizeMeta;
+    }) => {
+      const thumb = opts.frames[0] ? generateThumbnail(opts.frames[0].imageData) : "";
+      const summary = formatOptimizeSummary(opts.meta, opts.frames.length);
+      const variantName = `${opts.groupName}_${opts.meta.presetLabel}.crs`;
+      await archiveItemWithHashDedup({
+        name: variantName,
+        timestamp: Date.now(),
+        size: opts.binary.length,
+        type: "amk_bin",
+        originalW: opts.width,
+        originalH: opts.height,
+        frameCount: opts.frames.length,
+        thumbnail: thumb,
+        originalBuffer: opts.binary.slice(),
+        isPreset: false,
+        isVariant: true,
+        groupId: opts.groupId,
+        groupName: opts.groupName,
+        optimizeSummary: summary,
+        optimizeMeta: opts.meta,
+      });
+    },
+    [archiveItemWithHashDedup],
+  );
+
   const handleQuickOptimizeUploadLibraryItem = async (item: LibraryItem) => {
     if (!hidClient.isConnected) {
       const ok = await handleConnect(false);
@@ -1941,6 +2030,10 @@ export function App() {
     try {
       const prepared = await prepareLibraryItemForHardware(item);
       const total = prepared.frames.length;
+      const isShort = total <= 12;
+      const simThreshold = total > 1 ? (isShort ? 3.0 : 2.5) : 0;
+      const targetFps = total > 12 ? 12 : 0;
+      const maxFrames = total > 12 ? Math.max(6, Math.round(total * 0.5)) : total;
       const optimized = optimizeAmkFrames(
         prepared.frames,
         screenSpec.width,
@@ -1948,9 +2041,9 @@ export function App() {
         screenSpec.magic,
         prepared.unoptimizedBytes,
         {
-          similarityThreshold: total > 1 ? 2.0 : 0,
-          targetFps: total > 24 ? 12 : total > 12 ? 15 : 0,
-          maxFrames: total > 20 ? Math.max(12, Math.round(total * 0.55)) : total,
+          similarityThreshold: simThreshold,
+          targetFps,
+          maxFrames,
           autoLoopTrim: true,
           trimStart: 0,
           trimEnd: Math.max(0, total - 1),
@@ -1961,9 +2054,28 @@ export function App() {
       );
 
       toast.dismiss(loadingToastId);
+      const groupId = item.groupId || item.id;
+      const groupName = item.groupName || cleanGroupStem(item.name);
+      const meta: LibraryOptimizeMeta = {
+        presetLabel: isShort ? "丝滑 VFR" : "均衡",
+        similarityThreshold: simThreshold,
+        targetFps,
+        maxFrames: optimized.outputFrameCount,
+        savedPercent: optimized.savedPercent,
+      };
+      await archiveOptimizedVariant({
+        binary: optimized.binary,
+        frames: optimized.frames,
+        width: screenSpec.width,
+        height: screenSpec.height,
+        groupId,
+        groupName,
+        meta,
+      }).catch(() => {});
+
       const savedDesc =
         optimized.savedPercent > 0
-          ? `已自动优化 ${total}F → ${optimized.outputFrameCount}F（${formatBytes(optimized.optimizedBytes)}，省 ${optimized.savedPercent}%）`
+          ? `已自动优化 ${total}F → ${optimized.outputFrameCount}F（${formatBytes(optimized.optimizedBytes)}，省 ${optimized.savedPercent}%）并归档至原图分组`
           : `${optimized.outputFrameCount}F · ${formatBytes(optimized.optimizedBytes)}`;
 
       const wasBusy = queueRunningRef.current || hidClient.isBusy;
@@ -1992,6 +2104,8 @@ export function App() {
       setOptimizerTarget({
         mode: "upload",
         sourceLabel: item.name,
+        sourceGroupId: item.groupId || item.id,
+        sourceGroupName: item.groupName || cleanGroupStem(item.name),
         file: {
           index: -1,
           name: prepared.targetFileName,
@@ -2019,9 +2133,37 @@ export function App() {
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
     optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
   ) => {
-    const isUploadMode = optimizerTarget?.mode === "upload";
+    const currentTarget = optimizerTarget;
+    const isUploadMode = currentTarget?.mode === "upload";
     setOptimizerTarget(null);
+
+    const resolvedGroupId =
+      currentTarget?.sourceGroupId || `flash_${cleanGroupStem(file.name).toUpperCase()}`;
+    const resolvedGroupName =
+      currentTarget?.sourceGroupName || cleanGroupStem(file.name);
+    const resolvedWidth = currentTarget?.width ?? screenSpec.width;
+    const resolvedHeight = currentTarget?.height ?? screenSpec.height;
+
+    const persistVariantToLibrary = async (savedPct: number) => {
+      const meta: LibraryOptimizeMeta = optimizeMeta
+        ? { ...optimizeMeta, savedPercent: savedPct }
+        : {
+            presetLabel: "智能优化",
+            maxFrames: optimizedFrames.length,
+            savedPercent: savedPct,
+          };
+      await archiveOptimizedVariant({
+        binary: optimizedBinary,
+        frames: optimizedFrames,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        groupId: resolvedGroupId,
+        groupName: resolvedGroupName,
+        meta,
+      }).catch(() => {});
+    };
 
     if (isUploadMode) {
       if (!hidClient.isConnected) {
@@ -2032,11 +2174,12 @@ export function App() {
         0,
         Math.round((1 - optimizedBinary.length / Math.max(1, file.size)) * 100),
       );
+      await persistVariantToLibrary(savedPct);
       enqueueDirectBinaryUpload(
         file.name,
         optimizedBinary,
         `优化写入 · ${file.name}`,
-        `已优化至 ${optimizedFrames.length} 帧（${formatBytes(optimizedBinary.length)}${savedPct > 0 ? `，省 ${savedPct}%` : ""}）`,
+        `已优化至 ${optimizedFrames.length} 帧（${formatBytes(optimizedBinary.length)}${savedPct > 0 ? `，省 ${savedPct}%` : ""}）并标记参数归档至本地库`,
       );
       return;
     }
@@ -2045,6 +2188,12 @@ export function App() {
     if (!checkFlashSpaceForUpload(latestBeforeReplace.name, optimizedBinary.length, latestBeforeReplace.size)) {
       return;
     }
+
+    const replaceSavedPct = Math.max(
+      0,
+      Math.round((1 - optimizedBinary.length / Math.max(1, latestBeforeReplace.size)) * 100),
+    );
+    await persistVariantToLibrary(replaceSavedPct);
 
     const binaryCopy = optimizedBinary.slice();
     const replaceDelta = binaryCopy.length - latestBeforeReplace.size;
@@ -2376,7 +2525,20 @@ export function App() {
     }
     try {
       const thumb = generateThumbnail(activeCompiled.previewFrames[0].imageData);
-      const cleanBase = (sourceName || "未命名动画").replace(/_已调参$/, "");
+      const cleanBase = cleanGroupStem(sourceName || "未命名动画");
+      const presetMeta: LibraryOptimizeMeta = {
+        presetLabel: "已调参",
+        similarityThreshold: settings.deduplicateFrames ? settings.similarityThreshold : 0,
+        targetFps: settings.targetFps,
+        maxFrames: activeCompiled.stats.outputFrameCount,
+        trimStart: settings.trimStart > 0 ? settings.trimStart : undefined,
+        trimEnd:
+          settings.trimEnd > 0 && settings.trimEnd < sourceFrames.length - 1
+            ? settings.trimEnd
+            : undefined,
+      };
+      const groupId = sourceGroupRef.current?.groupId || `stem_${cleanBase.toLowerCase()}`;
+      const groupName = sourceGroupRef.current?.groupName || cleanBase;
       const item: LibraryItem = {
         id: `preset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
         name: `${cleanBase}_已调参`,
@@ -2389,6 +2551,11 @@ export function App() {
         thumbnail: thumb,
         originalBuffer: sourceRawBuffer,
         isPreset: true,
+        isVariant: true,
+        groupId,
+        groupName,
+        optimizeSummary: formatOptimizeSummary(presetMeta, activeCompiled.stats.outputFrameCount),
+        optimizeMeta: presetMeta,
         blueprint: {
           cropX: settings.cropX,
           cropY: settings.cropY,

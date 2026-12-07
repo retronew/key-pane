@@ -11,6 +11,8 @@ import {
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
+  Layers,
+  LayoutGrid,
   Pause,
   Pencil,
   Play,
@@ -62,6 +64,7 @@ export interface DevicePreviewRecord {
 
 const STORAGE_VAULT_AUTOPLAY = "keypane:vault-autoplay";
 const STORAGE_VAULT_TAB = "keypane:vault-tab";
+const STORAGE_VAULT_LIBRARY_VIEW = "keypane:vault-library-view";
 const FLASH_CAPACITY_PRESETS_MB = [4, 8, 15, 16, 32] as const;
 const TOOLBAR_INPUT_OPTICS = {
   shadow: 1,
@@ -70,6 +73,100 @@ const TOOLBAR_INPUT_OPTICS = {
   shadowFlush: false,
 } as const;
 const parsedLibraryAmkCache = new Map<string, DecodedFrame[]>();
+
+interface LibraryFolderGroup {
+  key: string;
+  title: string;
+  original: LibraryItem | null;
+  items: LibraryItem[];
+  latestTimestamp: number;
+}
+
+function cleanLibraryGroupStem(name: string): string {
+  return (
+    name
+      .replace(/\.[^.]+$/, "")
+      .replace(/(?:_已调参|_优化|_均衡|_轻度|_极限|_丝滑\s*VFR|_无缝短循环|_自定义优化)+$/i, "")
+      .trim() || "未命名素材"
+  );
+}
+
+function loadLibraryViewPref(): "grouped" | "flat" {
+  try {
+    const raw = localStorage.getItem(STORAGE_VAULT_LIBRARY_VIEW);
+    if (raw === "grouped" || raw === "flat") return raw;
+  } catch {
+    // Ignore storage errors
+  }
+  return "grouped";
+}
+
+function buildLibraryGroups(items: LibraryItem[]): LibraryFolderGroup[] {
+  // First pass: collect explicit groupId -> canonical key, and map original item IDs / stems
+  const idToGroupKey = new Map<string, string>();
+  const stemToGroupKey = new Map<string, string>();
+
+  // Assign stable group keys for originals first so variants attach cleanly to their source
+  for (const item of items) {
+    const stem = (item.groupName || cleanLibraryGroupStem(item.name)).toLowerCase();
+    const isDerived = Boolean(item.isVariant || item.isPreset);
+    if (!isDerived) {
+      const key = item.groupId || item.id;
+      idToGroupKey.set(item.id, key);
+      if (item.groupId) idToGroupKey.set(item.groupId, key);
+      if (!stemToGroupKey.has(stem)) stemToGroupKey.set(stem, key);
+    }
+  }
+
+  const buckets = new Map<string, LibraryItem[]>();
+  for (const item of items) {
+    const stem = (item.groupName || cleanLibraryGroupStem(item.name)).toLowerCase();
+    const key =
+      (item.groupId && idToGroupKey.get(item.groupId)) ||
+      idToGroupKey.get(item.id) ||
+      stemToGroupKey.get(stem) ||
+      item.groupId ||
+      `stem:${stem}`;
+
+    if (item.groupId && !idToGroupKey.has(item.groupId)) {
+      idToGroupKey.set(item.groupId, key);
+    }
+    if (!stemToGroupKey.has(stem)) {
+      stemToGroupKey.set(stem, key);
+    }
+
+    const list = buckets.get(key);
+    if (list) list.push(item);
+    else buckets.set(key, [item]);
+  }
+
+  const groups: LibraryFolderGroup[] = [];
+  for (const [key, list] of buckets.entries()) {
+    // Pick the original (non-variant & non-preset; if multiple, oldest source first)
+    const originals = list
+      .filter((i) => !i.isVariant && !i.isPreset)
+      .sort((a, b) => a.timestamp - b.timestamp);
+    const original = originals[0] ?? null;
+    const rest = list
+      .filter((i) => i !== original)
+      .sort((a, b) => b.timestamp - a.timestamp);
+    const ordered = original ? [original, ...rest] : rest;
+    const latestTimestamp = ordered.reduce((m, i) => Math.max(m, i.timestamp), 0);
+    const title =
+      original?.groupName ||
+      cleanLibraryGroupStem(original?.name || ordered[0]?.groupName || ordered[0]?.name || "素材组");
+
+    groups.push({
+      key,
+      title,
+      original,
+      items: ordered,
+      latestTimestamp,
+    });
+  }
+
+  return groups.sort((a, b) => b.latestTimestamp - a.latestTimestamp);
+}
 
 function loadVaultTabPref(connected: boolean): "device" | "library" {
   try {
@@ -605,6 +702,9 @@ export function VaultView({
   onExportAllLibrary,
 }: VaultViewProps) {
   const [tab, setTab] = useState<"device" | "library">(() => loadVaultTabPref(connected));
+  const [libraryViewMode, setLibraryViewMode] = useState<"grouped" | "flat">(loadLibraryViewPref);
+  const [openFolderKey, setOpenFolderKey] = useState<string | null>(null);
+  const [renderedFolder, setRenderedFolder] = useState<LibraryFolderGroup | null>(null);
   const [search, setSearch] = useState("");
   const [autoPlayCards, setAutoPlayCards] = useState<boolean>(loadVaultAutoPlayPref);
   const [hoveredCardKey, setHoveredCardKey] = useState<string | null>(null);
@@ -614,6 +714,15 @@ export function VaultView({
   const [pendingDeleteLocal, setPendingDeleteLocal] = useState<LibraryItem | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleChangeLibraryViewMode = (next: "grouped" | "flat") => {
+    setLibraryViewMode(next);
+    try {
+      localStorage.setItem(STORAGE_VAULT_LIBRARY_VIEW, next);
+    } catch {
+      // Ignore storage errors
+    }
+  };
 
   const handleChangeTab = (next: "device" | "library") => {
     setTab(next);
@@ -663,10 +772,29 @@ export function VaultView({
   const filteredLibrary = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = q
-      ? libraryItems.filter((i) => i.name.toLowerCase().includes(q))
+      ? libraryItems.filter(
+          (i) =>
+            i.name.toLowerCase().includes(q) ||
+            (i.groupName?.toLowerCase().includes(q) ?? false) ||
+            (i.optimizeSummary?.toLowerCase().includes(q) ?? false),
+        )
       : [...libraryItems];
     return list.sort((a, b) => b.timestamp - a.timestamp);
   }, [libraryItems, search]);
+
+  const libraryGroups = useMemo(
+    () => buildLibraryGroups(filteredLibrary),
+    [filteredLibrary],
+  );
+
+  const activeFolder = useMemo(
+    () => (openFolderKey ? libraryGroups.find((g) => g.key === openFolderKey) ?? null : null),
+    [libraryGroups, openFolderKey],
+  );
+  if (activeFolder && activeFolder !== renderedFolder) {
+    setRenderedFolder(activeFolder);
+  }
+  const displayFolder = activeFolder ?? renderedFolder;
 
   const commitRename = async (id: string) => {
     const trimmed = editingName.trim();
@@ -821,29 +949,42 @@ export function VaultView({
         ) : (
           <div className="flex flex-wrap items-center gap-2">
             {libraryItems.length > 0 && (
-              <AppTooltip
-                content={
-                  autoPlayCards
-                    ? "当前动图全部自动播放；点击暂停省电，暂停后鼠标悬停卡片可自动播放"
-                    : "当前动图已暂停（悬停卡片自动播放）；点击开启全部自动播放"
-                }
-                side="bottom"
-              >
-                <GlassButton
-                  material="tinted"
+              <>
+                <GlassTabs
+                  aria-label="收藏库视图"
                   size="sm"
-                  onClick={toggleAutoPlayCards}
-                  icon={autoPlayCards ? <Pause /> : <Play />}
-                  iconPosition="start"
-                  className={
+                  value={libraryViewMode}
+                  onValueChange={handleChangeLibraryViewMode}
+                  options={[
+                    { value: "grouped", label: "分组", icon: <Layers className="h-3 w-3" /> },
+                    { value: "flat", label: "平铺", icon: <LayoutGrid className="h-3 w-3" /> },
+                  ]}
+                />
+
+                <AppTooltip
+                  content={
                     autoPlayCards
-                      ? "bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
-                      : "bg-amber-500/15 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200"
+                      ? "当前动图全部自动播放；点击暂停省电，暂停后鼠标悬停卡片可自动播放"
+                      : "当前动图已暂停（悬停卡片自动播放）；点击开启全部自动播放"
                   }
+                  side="bottom"
                 >
-                  {autoPlayCards ? "暂停动图" : "悬停播放"}
-                </GlassButton>
-              </AppTooltip>
+                  <GlassButton
+                    material="tinted"
+                    size="sm"
+                    onClick={toggleAutoPlayCards}
+                    icon={autoPlayCards ? <Pause /> : <Play />}
+                    iconPosition="start"
+                    className={
+                      autoPlayCards
+                        ? "bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                        : "bg-amber-500/15 text-amber-800 dark:bg-amber-400/20 dark:text-amber-200"
+                    }
+                  >
+                    {autoPlayCards ? "暂停动图" : "悬停播放"}
+                  </GlassButton>
+                </AppTooltip>
+              </>
             )}
             <GlassInput
               size="sm"
@@ -1149,137 +1290,566 @@ export function VaultView({
           </div>
         ) : (
           <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
-            {filteredLibrary.map((item) => {
-              const cardHoverId = `lib:${item.id}`;
-              const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
+            {libraryViewMode === "grouped"
+              ? libraryGroups.map((group) => {
+                  if (group.items.length === 1) {
+                    const item = group.items[0];
+                    const isOriginal = !item.isVariant && !item.isPreset;
+                    const cardHoverId = `lib:${item.id}`;
+                    const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
 
-              return (
-                <div
-                  key={item.id}
-                  onMouseEnter={() => setHoveredCardKey(cardHoverId)}
-                  onMouseLeave={() =>
-                    setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
-                  }
-                  onClick={() => {
-                    if (editingId !== item.id) void onSelectLibraryItem(item);
-                  }}
-                  className="group cursor-pointer"
-                >
-                  <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
-                    <LibraryCardPreview item={item} playing={shouldPlay} />
-
-                    {item.isPreset && (
-                      <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
-                        已调参
-                      </span>
-                    )}
-
-                    {/* Uniform circular hover actions matching Flash Gallery */}
-                    <div
-                      className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <AppTooltip
-                        content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          aria-label="一键优化上传键盘"
-                          onClick={() => void onQuickUploadLibraryItem(item)}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
-                        >
-                          <Upload className="h-3 w-3" />
-                        </button>
-                      </AppTooltip>
-
-                      <AppTooltip
-                        content="瘦身对比调参后上传键盘（免进编辑页，支持排队）"
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          aria-label="瘦身预览后上传"
-                          onClick={() => void onOptimizeUploadLibraryItem(item)}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
-                        >
-                          <Sparkles className="h-3 w-3" />
-                        </button>
-                      </AppTooltip>
-
-                      <AppTooltip content="重命名" side="top">
-                        <button
-                          type="button"
-                          aria-label="重命名"
-                          onClick={() => {
-                            setEditingId(item.id);
-                            setEditingName(item.name);
-                          }}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
-                        >
-                          <Pencil className="h-3 w-3" />
-                        </button>
-                      </AppTooltip>
-
-                      <AppTooltip content="导出 .mxa" side="top">
-                        <button
-                          type="button"
-                          aria-label="导出 MXA"
-                          onClick={() => onExportLibraryItem(item)}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
-                        >
-                          <Download className="h-3 w-3" />
-                        </button>
-                      </AppTooltip>
-
-                      <AppTooltip content="删除" side="top">
-                        <button
-                          type="button"
-                          aria-label="删除"
-                          onClick={() => setPendingDeleteLocal(item)}
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </AppTooltip>
-                    </div>
-                  </div>
-
-                  <div className="mt-1.5 px-0.5">
-                    {editingId === item.id ? (
-                      <input
-                        autoFocus
-                        value={editingName}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => setEditingName(e.target.value)}
-                        onBlur={() => void commitRename(item.id)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") void commitRename(item.id);
-                          if (e.key === "Escape") setEditingId(null);
+                    return (
+                      <div
+                        key={item.id}
+                        onMouseEnter={() => setHoveredCardKey(cardHoverId)}
+                        onMouseLeave={() =>
+                          setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
+                        }
+                        onClick={() => {
+                          if (editingId !== item.id) void onSelectLibraryItem(item);
                         }}
-                        className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
-                      />
-                    ) : (
-                      <AppTooltip content={item.name} side="bottom">
-                        <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
-                          {item.name}
+                        className="group cursor-pointer"
+                      >
+                        <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+                          <LibraryCardPreview item={item} playing={shouldPlay} />
+
+                          {item.optimizeMeta?.presetLabel ? (
+                            <AppTooltip
+                              content={item.optimizeSummary || item.optimizeMeta.presetLabel}
+                              side="top"
+                            >
+                              <span className="absolute top-1.5 left-1.5 rounded-full bg-emerald-600/85 px-1.5 py-0.5 text-[9px] font-medium text-white backdrop-blur-md">
+                                {item.optimizeMeta.presetLabel}
+                              </span>
+                            </AppTooltip>
+                          ) : item.isPreset ? (
+                            <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
+                              已调参
+                            </span>
+                          ) : isOriginal ? (
+                            <span className="absolute top-1.5 left-1.5 rounded-full bg-blue-600/80 px-1.5 py-0.5 text-[9px] font-medium text-white backdrop-blur-md">
+                              原图
+                            </span>
+                          ) : null}
+
+                          {item.optimizeMeta?.savedPercent && item.optimizeMeta.savedPercent > 0 ? (
+                            <span className="absolute top-1.5 right-1.5 rounded-full bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-medium text-emerald-300 backdrop-blur-md tabular-nums">
+                              -{item.optimizeMeta.savedPercent}%
+                            </span>
+                          ) : null}
+
+                          {/* Uniform circular hover actions matching Flash Gallery */}
+                          <div
+                            className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <AppTooltip
+                              content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label="一键优化上传键盘"
+                                onClick={() => void onQuickUploadLibraryItem(item)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                              >
+                                <Upload className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+
+                            <AppTooltip
+                              content="瘦身对比调参后上传键盘（免进编辑页，支持排队）"
+                              side="top"
+                            >
+                              <button
+                                type="button"
+                                aria-label="瘦身预览后上传"
+                                onClick={() => void onOptimizeUploadLibraryItem(item)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+
+                            <AppTooltip content="重命名" side="top">
+                              <button
+                                type="button"
+                                aria-label="重命名"
+                                onClick={() => {
+                                  setEditingId(item.id);
+                                  setEditingName(item.name);
+                                }}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+
+                            <AppTooltip content="导出 .mxa" side="top">
+                              <button
+                                type="button"
+                                aria-label="导出 MXA"
+                                onClick={() => onExportLibraryItem(item)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
+                              >
+                                <Download className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+
+                            <AppTooltip content="删除" side="top">
+                              <button
+                                type="button"
+                                aria-label="删除"
+                                onClick={() => setPendingDeleteLocal(item)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </AppTooltip>
+                          </div>
                         </div>
-                      </AppTooltip>
-                    )}
-                    <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
-                      <span>
-                        {item.originalW}×{item.originalH}
-                        {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
-                      </span>
-                      <span>{formatBytes(item.size)}</span>
+
+                        <div className="mt-1.5 px-0.5">
+                          {editingId === item.id ? (
+                            <input
+                              autoFocus
+                              value={editingName}
+                              onClick={(e) => e.stopPropagation()}
+                              onChange={(e) => setEditingName(e.target.value)}
+                              onBlur={() => void commitRename(item.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") void commitRename(item.id);
+                                if (e.key === "Escape") setEditingId(null);
+                              }}
+                              className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
+                            />
+                          ) : (
+                            <AppTooltip content={item.name} side="bottom">
+                              <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                                {item.name}
+                              </div>
+                            </AppTooltip>
+                          )}
+                          {item.optimizeSummary && (
+                            <AppTooltip content={item.optimizeSummary} side="bottom">
+                              <div className="mt-0.5 truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                                {item.optimizeSummary}
+                              </div>
+                            </AppTooltip>
+                          )}
+                          <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
+                            <span>
+                              {item.originalW}×{item.originalH}
+                              {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
+                            </span>
+                            <span>{formatBytes(item.size)}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  // Apple / iOS-style Stacked Card Folder for 2+ related versions (Original + Optimized Variants)
+                  const previewItems = group.items.slice(0, 4);
+                  const extraCount = Math.max(0, group.items.length - 4);
+                  const variantCount = group.original
+                    ? group.items.length - 1
+                    : group.items.length;
+
+                  return (
+                    <div
+                      key={`folder:${group.key}`}
+                      onClick={() => setOpenFolderKey(group.key)}
+                      className="group cursor-pointer"
+                    >
+                      <div className="relative pt-1.5">
+                        {/* Stacked back-card silhouettes that subtly fan upward on hover */}
+                        <div className="pointer-events-none absolute top-0 right-2.5 left-2.5 h-3 rounded-t-xl border border-black/8 bg-neutral-300/75 transition-transform duration-200 group-hover:-translate-y-0.5 dark:border-white/10 dark:bg-neutral-700/70" />
+                        <div className="pointer-events-none absolute top-0.5 right-1.5 left-1.5 h-3 rounded-t-xl border border-black/10 bg-neutral-200/90 transition-transform duration-200 group-hover:-translate-y-0.5 dark:border-white/12 dark:bg-neutral-800/90" />
+
+                        {/* Main frosted card folder container with 2-split or 2x2 mini-thumbnails */}
+                        <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-900/95 p-1.5 shadow-sm outline-1 -outline-offset-1 outline-black/12 transition-transform duration-200 group-hover:scale-[1.015] dark:bg-neutral-900 dark:outline-white/15">
+                          <div
+                            className={`grid h-full w-full gap-1 ${
+                              previewItems.length === 2 ? "grid-cols-2" : "grid-cols-2 grid-rows-2"
+                            }`}
+                          >
+                            {previewItems.map((sub, idx) => {
+                              const isOrigSlot = group.original?.id === sub.id;
+                              const isLastWithExtra = idx === 3 && extraCount > 0;
+                              return (
+                                <div
+                                  key={sub.id}
+                                  className="relative overflow-hidden rounded-[7px] bg-neutral-950 ring-1 ring-white/10"
+                                >
+                                  {sub.thumbnail ? (
+                                    <img
+                                      src={sub.thumbnail}
+                                      alt={sub.name}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full items-center justify-center font-mono text-[9px] text-white/45">
+                                      RAW
+                                    </div>
+                                  )}
+                                  {isOrigSlot && (
+                                    <span className="absolute top-0.5 left-0.5 rounded bg-blue-600/90 px-1 py-px text-[8px] font-medium leading-tight text-white">
+                                      原
+                                    </span>
+                                  )}
+                                  {isLastWithExtra && (
+                                    <div className="absolute inset-0 flex items-center justify-center bg-black/60 font-mono text-xs font-semibold text-white backdrop-blur-[2px]">
+                                      +{extraCount + 1}
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          {/* Folder count badge */}
+                          <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-full bg-black/72 px-1.5 py-0.5 font-mono text-[9px] font-medium text-white backdrop-blur-md tabular-nums">
+                            <Layers className="h-2.5 w-2.5 text-blue-300" />
+                            <span>{group.items.length}</span>
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 px-0.5">
+                        <AppTooltip content={`${group.title}（点击展开分组卡片）`} side="bottom">
+                          <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                            {group.title}
+                          </div>
+                        </AppTooltip>
+                        <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
+                          <span className="truncate">
+                            {group.original ? `原图 + ${variantCount} 优化版` : `${group.items.length} 个版本`}
+                          </span>
+                          <span className="shrink-0 text-blue-600 dark:text-blue-400">展开</span>
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
-              );
-            })}
+                  );
+                })
+              : filteredLibrary.map((item) => {
+                  const isOriginal = !item.isVariant && !item.isPreset;
+                  const cardHoverId = `lib:${item.id}`;
+                  const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
+
+                  return (
+                    <div
+                      key={item.id}
+                      onMouseEnter={() => setHoveredCardKey(cardHoverId)}
+                      onMouseLeave={() =>
+                        setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
+                      }
+                      onClick={() => {
+                        if (editingId !== item.id) void onSelectLibraryItem(item);
+                      }}
+                      className="group cursor-pointer"
+                    >
+                      <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+                        <LibraryCardPreview item={item} playing={shouldPlay} />
+
+                        {item.optimizeMeta?.presetLabel ? (
+                          <AppTooltip
+                            content={item.optimizeSummary || item.optimizeMeta.presetLabel}
+                            side="top"
+                          >
+                            <span className="absolute top-1.5 left-1.5 rounded-full bg-emerald-600/85 px-1.5 py-0.5 text-[9px] font-medium text-white backdrop-blur-md">
+                              {item.optimizeMeta.presetLabel}
+                            </span>
+                          </AppTooltip>
+                        ) : item.isPreset ? (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
+                            已调参
+                          </span>
+                        ) : isOriginal ? (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-blue-600/80 px-1.5 py-0.5 text-[9px] font-medium text-white backdrop-blur-md">
+                            原图
+                          </span>
+                        ) : null}
+
+                        {item.optimizeMeta?.savedPercent && item.optimizeMeta.savedPercent > 0 ? (
+                          <span className="absolute top-1.5 right-1.5 rounded-full bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-medium text-emerald-300 backdrop-blur-md tabular-nums">
+                            -{item.optimizeMeta.savedPercent}%
+                          </span>
+                        ) : null}
+
+                        {/* Uniform circular hover actions matching Flash Gallery */}
+                        <div
+                          className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <AppTooltip
+                            content="一键智能优化并直接上传键盘（免进编辑页，支持排队）"
+                            side="top"
+                          >
+                            <button
+                              type="button"
+                              aria-label="一键优化上传键盘"
+                              onClick={() => void onQuickUploadLibraryItem(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                            >
+                              <Upload className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip
+                            content="瘦身对比调参后上传键盘（免进编辑页，支持排队）"
+                            side="top"
+                          >
+                            <button
+                              type="button"
+                              aria-label="瘦身预览后上传"
+                              onClick={() => void onOptimizeUploadLibraryItem(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="重命名" side="top">
+                            <button
+                              type="button"
+                              aria-label="重命名"
+                              onClick={() => {
+                                setEditingId(item.id);
+                                setEditingName(item.name);
+                              }}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="导出 .mxa" side="top">
+                            <button
+                              type="button"
+                              aria-label="导出 MXA"
+                              onClick={() => onExportLibraryItem(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
+                            >
+                              <Download className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="删除" side="top">
+                            <button
+                              type="button"
+                              aria-label="删除"
+                              onClick={() => setPendingDeleteLocal(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 px-0.5">
+                        {editingId === item.id ? (
+                          <input
+                            autoFocus
+                            value={editingName}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => setEditingName(e.target.value)}
+                            onBlur={() => void commitRename(item.id)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") void commitRename(item.id);
+                              if (e.key === "Escape") setEditingId(null);
+                            }}
+                            className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
+                          />
+                        ) : (
+                          <AppTooltip content={item.name} side="bottom">
+                            <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                              {item.name}
+                            </div>
+                          </AppTooltip>
+                        )}
+                        {item.optimizeSummary && (
+                          <AppTooltip content={item.optimizeSummary} side="bottom">
+                            <div className="mt-0.5 truncate font-mono text-[9.5px] text-emerald-600 dark:text-emerald-400">
+                              {item.optimizeSummary}
+                            </div>
+                          </AppTooltip>
+                        )}
+                        <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
+                          <span>
+                            {item.originalW}×{item.originalH}
+                            {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
+                          </span>
+                          <span>{formatBytes(item.size)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
           </div>
         )}
       </div>
+
+      {/* Apple / iOS-Style Expanded Liquid Glass Card Folder Sheet */}
+      <GlassDialog
+        open={activeFolder !== null}
+        onOpenChange={(open) => {
+          if (!open) setOpenFolderKey(null);
+        }}
+      >
+        <GlassDialogContent tint={0.95} className="w-[min(46rem,calc(100vw-2rem))] p-5">
+          {displayFolder && (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-950 dark:text-white">
+                    <Layers className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                    <span className="truncate">{displayFolder.title}</span>
+                    <span className="rounded-full bg-black/[0.06] px-2 py-0.5 font-mono text-[10px] font-normal text-neutral-600 dark:bg-white/[0.1] dark:text-neutral-300">
+                      {displayFolder.items.length} 项
+                    </span>
+                  </GlassDialogTitle>
+                  <GlassDialogDescription className="mt-1 text-xs font-normal text-neutral-500 dark:text-neutral-400">
+                    自动聚合原图与各档优化版本，点击任意卡片进入创作台，或悬停一键上传键盘。
+                  </GlassDialogDescription>
+                </div>
+                <GlassDialogClose
+                  variant="quiet"
+                  className="!h-8 !w-auto shrink-0 !px-3.5 !text-xs !font-normal"
+                >
+                  关闭
+                </GlassDialogClose>
+              </div>
+
+              <div className="apple-scroll mt-4 grid max-h-[62vh] grid-cols-2 gap-3.5 overflow-y-auto pr-1 sm:grid-cols-3 md:grid-cols-4">
+                {displayFolder.items.map((item) => {
+                  const isOriginal = displayFolder.original?.id === item.id;
+                  const cardHoverId = `folder-item:${item.id}`;
+                  const shouldPlay = autoPlayCards || hoveredCardKey === cardHoverId;
+
+                  return (
+                    <div
+                      key={item.id}
+                      onMouseEnter={() => setHoveredCardKey(cardHoverId)}
+                      onMouseLeave={() =>
+                        setHoveredCardKey((cur) => (cur === cardHoverId ? null : cur))
+                      }
+                      onClick={() => {
+                        setOpenFolderKey(null);
+                        void onSelectLibraryItem(item);
+                      }}
+                      className="group cursor-pointer"
+                    >
+                      <div
+                        className={`relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 ${
+                          isOriginal
+                            ? "outline-blue-500/60 ring-1 ring-blue-500/30"
+                            : "outline-black/10 dark:outline-white/12"
+                        }`}
+                      >
+                        <LibraryCardPreview item={item} playing={shouldPlay} />
+
+                        {isOriginal ? (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-blue-600/92 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-md">
+                            原图
+                          </span>
+                        ) : (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-emerald-600/90 px-2 py-0.5 text-[10px] font-medium text-white backdrop-blur-md">
+                            {item.optimizeMeta?.presetLabel || (item.isPreset ? "已调参" : "优化版")}
+                          </span>
+                        )}
+
+                        {item.optimizeMeta?.savedPercent && item.optimizeMeta.savedPercent > 0 ? (
+                          <span className="absolute top-1.5 right-1.5 rounded-full bg-black/70 px-1.5 py-0.5 font-mono text-[9.5px] font-medium text-emerald-300 backdrop-blur-md tabular-nums">
+                            -{item.optimizeMeta.savedPercent}%
+                          </span>
+                        ) : null}
+
+                        <div
+                          className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <AppTooltip content="一键优化并直接上传键盘（支持排队）" side="top">
+                            <button
+                              type="button"
+                              aria-label="一键优化上传键盘"
+                              onClick={() => {
+                                setOpenFolderKey(null);
+                                void onQuickUploadLibraryItem(item);
+                              }}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500"
+                            >
+                              <Upload className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                          <AppTooltip content="瘦身对比调参后上传键盘" side="top">
+                            <button
+                              type="button"
+                              aria-label="瘦身预览后上传"
+                              onClick={() => {
+                                setOpenFolderKey(null);
+                                void onOptimizeUploadLibraryItem(item);
+                              }}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                          <AppTooltip content="导出 .mxa" side="top">
+                            <button
+                              type="button"
+                              aria-label="导出 MXA"
+                              onClick={() => onExportLibraryItem(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90"
+                            >
+                              <Download className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                          <AppTooltip content="删除此版本" side="top">
+                            <button
+                              type="button"
+                              aria-label="删除"
+                              onClick={() => setPendingDeleteLocal(item)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 space-y-0.5 px-0.5">
+                        <AppTooltip content={item.name} side="bottom">
+                          <div className="truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                            {item.name}
+                          </div>
+                        </AppTooltip>
+                        {item.optimizeSummary ? (
+                          <div className="truncate font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                            {item.optimizeSummary}
+                          </div>
+                        ) : isOriginal ? (
+                          <div className="text-[10px] text-blue-600 dark:text-blue-400">
+                            原始素材
+                          </div>
+                        ) : null}
+                        <div className="flex items-center justify-between font-mono text-[10px] text-neutral-400 tabular-nums">
+                          <span>
+                            {item.originalW}×{item.originalH}
+                            {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
+                          </span>
+                          <span>{formatBytes(item.size)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </GlassDialogContent>
+      </GlassDialog>
 
       {/* Delete Device File Confirm */}
       <GlassDialog
