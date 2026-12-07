@@ -167,6 +167,15 @@ export function FloatingHeader({
             KeyPane
           </span>
 
+          <AppTooltip
+            content={`KeyPane v${__APP_VERSION__} · 构建 ${__APP_BUILD_TIME__} · #${__APP_COMMIT__}（每次部署自动更新）`}
+            side="bottom"
+          >
+            <span className="hidden shrink-0 cursor-default rounded-full bg-black/[0.045] px-2 py-0.5 font-mono text-[10px] font-normal text-neutral-500 tabular-nums dark:bg-white/[0.07] dark:text-neutral-400 xl:inline-flex">
+              v{__APP_VERSION__} · {__APP_BUILD_SHORT__}
+            </span>
+          </AppTooltip>
+
           {/* Genuine Liquid Glass Popover — snappy 250ms quick tempo, zero nested WebGL flashes */}
           <GlassPopover
             open={specOpen}

@@ -540,12 +540,9 @@ export class MatrixHidClient {
     try {
       reportProgress("opening", 0, startTime, 0, `正在打开 ${file.name}...`);
 
-      // Pause TFT screen animation so MCU SPI Flash bus isn't contending with HID reads
-      await this.sendAmkCommand(OP.DISPLAY_CONTROL, [0], 400).catch(() => {});
-
       // Reset any leaked handle first (matches official firmware safety practice)
       await this.sendAmkCommand(OP.FILE_CLOSE, [255], 1000).catch(() => {});
-      await sleep(25);
+      await sleep(60);
 
       const openResp = await this.sendAmkCommand(
         OP.FILE_OPEN,
@@ -619,7 +616,6 @@ export class MatrixHidClient {
       if (handle !== null) {
         await this.sendAmkCommand(OP.FILE_CLOSE, [handle], 1000).catch(() => {});
       }
-      await this.sendAmkCommand(OP.DISPLAY_CONTROL, [2], 400).catch(() => {});
       this.busy = false;
     }
   }
@@ -641,9 +637,8 @@ export class MatrixHidClient {
     const startTime = performance.now();
 
     try {
-      await this.sendAmkCommand(OP.DISPLAY_CONTROL, [0], 400).catch(() => {});
       await this.sendAmkCommand(OP.FILE_CLOSE, [255], 1000).catch(() => {});
-      await sleep(20);
+      await sleep(50);
 
       const openResp = await this.sendAmkCommand(OP.FILE_OPEN, [file.index, 1, 0], 3000);
       if (!openResp || openResp[2] !== ACK_OK) {
@@ -771,7 +766,6 @@ export class MatrixHidClient {
       if (handle !== null) {
         await this.sendAmkCommand(OP.FILE_CLOSE, [handle], 1000).catch(() => {});
       }
-      await this.sendAmkCommand(OP.DISPLAY_CONTROL, [2], 400).catch(() => {});
       this.busy = false;
     }
   }
@@ -837,11 +831,8 @@ export class MatrixHidClient {
         `正在准备闪存空间 (${safeName})，请勿断开键盘...`,
       );
 
-      // Pause TFT animation during flash writes to eliminate SPI Flash bus contention
-      await this.sendAmkCommand(OP.DISPLAY_CONTROL, [0], 400).catch(() => {});
-
       const nameBytes = new TextEncoder().encode(safeName);
-      // Wait up to 20s for flash sector erase on FILE_OPEN
+      // Wait up to 20s for flash sector erase on FILE_OPEN (matches official AMK protocol)
       const openResp = await this.sendAmkCommand(
         OP.FILE_OPEN,
         [255, 0, ...nameBytes],
@@ -852,8 +843,8 @@ export class MatrixHidClient {
       }
       handle = openResp[3];
 
-      // Brief settle delay (60ms); retry loop handles flash page busy seamlessly
-      await sleep(60);
+      // Proven 200ms settle delay matching Workshop protocol before first write packet
+      await sleep(200);
 
       const transferStart = performance.now();
       let offset = 0;
@@ -923,9 +914,10 @@ export class MatrixHidClient {
     } finally {
       if (handle !== null) {
         await this.sendAmkCommand(OP.FILE_CLOSE, [handle], 1500).catch(() => {});
-        await sleep(80);
+        await sleep(120);
         if (succeeded && options?.refreshDisplay !== false) {
           await this.sendAmkCommand(OP.DISPLAY_CONTROL, [2], 1000).catch(() => {});
+          await sleep(180);
         }
       }
       this.busy = false;

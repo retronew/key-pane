@@ -1534,7 +1534,7 @@ export function App() {
       await cacheDeviceBytes(uploadedEntry, activeCompiled.binary, true).catch(() => {});
 
       toast.success(`写入成功：${safeName}`, {
-        description: "已写入键盘闪存并同步缓存动图预览",
+        description: "AMK 固件需重新插拔 USB（或键盘切屏）后生效，已开启自动连回",
       });
       refreshedFiles = await refreshDeviceFiles(true);
     } catch (err) {

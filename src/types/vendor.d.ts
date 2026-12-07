@@ -1,5 +1,10 @@
 /// <reference types="w3c-web-hid" />
 
+declare const __APP_VERSION__: string;
+declare const __APP_COMMIT__: string;
+declare const __APP_BUILD_TIME__: string;
+declare const __APP_BUILD_SHORT__: string;
+
 declare module "*.wasm?inline" {
   const src: string;
   export default src;
