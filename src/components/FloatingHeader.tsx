@@ -17,12 +17,12 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { GlassButton, GlassTabs } from "@/components/liquid-glass";
-import { AppTooltip } from "@/components/ui/AppTooltip";
 import {
-  GrowGlassPopover,
-  GrowGlassPopoverContent,
-  GrowGlassPopoverTrigger,
-} from "@/components/ui/GrowGlassPopover";
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverTrigger,
+} from "@/components/liquid-glass/glass-popover";
+import { AppTooltip } from "@/components/ui/AppTooltip";
 import { NumberField } from "@/components/ui/NumberField";
 import { formatBytes, formatEta, formatSpeed } from "@/lib/format";
 import {
@@ -190,8 +190,8 @@ export function FloatingHeader({
             </span>
           </AppTooltip>
 
-          {/* GlassMenu-style `opening: 'grow'` Liquid Glass menu — silky single-spring pour, zero opening flash */}
-          <GrowGlassPopover
+          {/* Native Liquid Glass Popover (morph) with content brightness washout suppressed for crisp blue accents */}
+          <GlassPopover
             open={specOpen}
             onOpenChange={(open) => {
               setSpecOpen(open);
@@ -203,8 +203,9 @@ export function FloatingHeader({
                 });
               }
             }}
+            from="top"
           >
-            <GrowGlassPopoverTrigger
+            <GlassPopoverTrigger
               disabled={isBusy}
               className="!h-8 !gap-1.5 !px-3 !text-xs !font-normal"
             >
@@ -220,13 +221,14 @@ export function FloatingHeader({
               <ChevronDown
                 className={`!size-3.5 opacity-60 transition-transform duration-150 ${specOpen ? "rotate-180" : ""}`}
               />
-            </GrowGlassPopoverTrigger>
+            </GlassPopoverTrigger>
 
-            <GrowGlassPopoverContent
+            <GlassPopoverContent
+              data-glass-soft-lit=""
+              over="edge"
               side="bottom"
               align="start"
-              sideOffset={8}
-              className="!w-[356px]"
+              className="!w-[356px] !p-3.5"
             >
               <div className="flex items-center justify-between px-0.5">
                 <span className="text-xs font-medium text-neutral-900 dark:text-white">
@@ -332,8 +334,8 @@ export function FloatingHeader({
                   </button>
                 </div>
               </div>
-            </GrowGlassPopoverContent>
-          </GrowGlassPopover>
+            </GlassPopoverContent>
+          </GlassPopover>
         </div>
 
         {/* Center: Compact Traveling Glass Lens Tabs (sm = 36px) */}

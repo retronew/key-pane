@@ -49,6 +49,11 @@
   font-weight: 500 !important;
 }
 
+/* Preserve smooth morph focus-in blur on GlassPopover while preventing brightness() washout on colored (blue) content */
+[data-glass-popup][data-glass-soft-lit]:not([data-glass-off]) [data-glass-list] {
+  filter: var(--glass-soft, none) !important;
+}
+
 @layer components {
   [data-slot][hidden]:not([hidden="until-found"]) {
     display: none !important;

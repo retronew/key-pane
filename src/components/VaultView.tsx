@@ -36,12 +36,12 @@ import {
   GlassDialogTitle,
 } from "@/components/liquid-glass/glass-dialog";
 import { GlassInput } from "@/components/liquid-glass/glass-input";
-import { AppTooltip } from "@/components/ui/AppTooltip";
 import {
-  GrowGlassPopover,
-  GrowGlassPopoverContent,
-  GrowGlassPopoverTrigger,
-} from "@/components/ui/GrowGlassPopover";
+  GlassPopover,
+  GlassPopoverContent,
+  GlassPopoverTrigger,
+} from "@/components/liquid-glass/glass-popover";
+import { AppTooltip } from "@/components/ui/AppTooltip";
 import { NumberField } from "@/components/ui/NumberField";
 import { parseAmkBinary } from "@/lib/amkCodec";
 import { formatBytes } from "@/lib/format";
@@ -328,7 +328,7 @@ function FlashCapacityPopover({
   const isSpaceFull = remainingBytes !== null && remainingBytes <= 0;
 
   return (
-    <GrowGlassPopover
+    <GlassPopover
       open={open}
       onOpenChange={(nextOpen) => {
         setOpen(nextOpen);
@@ -338,8 +338,9 @@ function FlashCapacityPopover({
           });
         }
       }}
+      from="top"
     >
-      <GrowGlassPopoverTrigger className="!h-8 !gap-2 !px-3 !font-mono !text-[11px] !font-normal tabular-nums">
+      <GlassPopoverTrigger className="!h-8 !gap-2 !px-3 !font-mono !text-[11px] !font-normal tabular-nums">
         {flashCapacityBytes !== null ? (
           <>
             <span className="h-1.5 w-10 overflow-hidden rounded-full bg-black/12 dark:bg-white/18">
@@ -377,9 +378,15 @@ function FlashCapacityPopover({
         <ChevronDown
           className={`!size-3.5 opacity-60 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
         />
-      </GrowGlassPopoverTrigger>
+      </GlassPopoverTrigger>
 
-      <GrowGlassPopoverContent side="bottom" align="end" sideOffset={8} className="!w-[316px]">
+      <GlassPopoverContent
+        data-glass-soft-lit=""
+        over="edge"
+        side="bottom"
+        align="end"
+        className="!w-[316px] !p-3.5"
+      >
         <div className="flex items-center justify-between px-0.5">
           <span className="text-xs font-medium text-neutral-900 dark:text-white">
             键盘闪存容量上限
@@ -525,8 +532,8 @@ function FlashCapacityPopover({
             </button>
           </div>
         </div>
-      </GrowGlassPopoverContent>
-    </GrowGlassPopover>
+      </GlassPopoverContent>
+    </GlassPopover>
   );
 }
 
