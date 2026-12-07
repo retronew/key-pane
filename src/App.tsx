@@ -58,7 +58,7 @@ import {
   putLibraryItem,
   savePendingOperation,
 } from "@/lib/libraryDb";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, formatEta } from "@/lib/format";
 import {
   decodeMediaBuffer,
   detectMediaType,
@@ -322,6 +322,18 @@ export function App() {
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [isOperationActive]);
+
+  // Reflect live transfer progress in the browser tab title so background tabs stay monitorable
+  useEffect(() => {
+    if (isTransferring && transfer) {
+      const pct = Math.round(transfer.percent);
+      const eta = transfer.etaSeconds > 0 ? ` · ${formatEta(transfer.etaSeconds)}` : "";
+      const verb = transfer.direction === "upload" ? "写入" : "读取";
+      document.title = `[${pct}%${eta}] ${verb} ${transfer.fileName} — KeyPane`;
+    } else {
+      document.title = "KeyPane — 键盘屏幕动画工作台";
+    }
+  }, [isTransferring, transfer]);
 
   useEffect(() => {
     try {

@@ -6,6 +6,11 @@ import type {
   ScreenSpec,
   TransferProgress,
 } from "../types/screen";
+import {
+  acquireTransferKeepAlive,
+  createWorkerInterval,
+  workerSleep,
+} from "./backgroundKeepAlive";
 
 /**
  * Matrix Lab / AMK / Faukwaa WebHID Protocol Constants
@@ -65,7 +70,7 @@ function matchesRawHidInterface(device: HIDDevice): boolean {
   );
 }
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+const sleep = (ms: number) => workerSleep(ms);
 
 /**
  * High-performance, hardware-safe WebHID client for Matrix Lab / AMK keyboards.
@@ -81,7 +86,7 @@ const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 export class MatrixHidClient {
   private device: HIDDevice | null = null;
   private pending: PendingRequest | null = null;
-  private watchdogTimer: number | null = null;
+  private stopWatchdogFn: (() => void) | null = null;
   private txBuffer = new Uint8Array(REPORT_SIZE);
   private busy = false;
   private onDisconnectCb: (() => void) | null = null;
@@ -174,8 +179,9 @@ export class MatrixHidClient {
   }
 
   private startWatchdog() {
-    if (this.watchdogTimer !== null) return;
-    this.watchdogTimer = window.setInterval(() => {
+    if (this.stopWatchdogFn !== null) return;
+    // Web Worker interval never gets clamped to 1s/60s in hidden background tabs
+    this.stopWatchdogFn = createWorkerInterval(() => {
       const req = this.pending;
       if (req && performance.now() > req.deadline) {
         this.pending = null;
@@ -185,9 +191,9 @@ export class MatrixHidClient {
   }
 
   private stopWatchdog() {
-    if (this.watchdogTimer !== null) {
-      clearInterval(this.watchdogTimer);
-      this.watchdogTimer = null;
+    if (this.stopWatchdogFn !== null) {
+      this.stopWatchdogFn();
+      this.stopWatchdogFn = null;
     }
   }
 
@@ -507,6 +513,7 @@ export class MatrixHidClient {
       maxBytes !== undefined ? Math.min(file.size, Math.max(0, maxBytes)) : file.size;
 
     this.busy = true;
+    const releaseKeepAlive = acquireTransferKeepAlive();
     let handle: number | null = null;
 
     const reportProgress = (
@@ -616,6 +623,7 @@ export class MatrixHidClient {
       if (handle !== null) {
         await this.sendAmkCommand(OP.FILE_CLOSE, [handle], 1000).catch(() => {});
       }
+      releaseKeepAlive();
       this.busy = false;
     }
   }
@@ -633,6 +641,7 @@ export class MatrixHidClient {
     if (this.busy) throw new Error("已有传输任务正在进行");
 
     this.busy = true;
+    const releaseKeepAlive = acquireTransferKeepAlive();
     let handle: number | null = null;
     const startTime = performance.now();
 
@@ -766,6 +775,7 @@ export class MatrixHidClient {
       if (handle !== null) {
         await this.sendAmkCommand(OP.FILE_CLOSE, [handle], 1000).catch(() => {});
       }
+      releaseKeepAlive();
       this.busy = false;
     }
   }
@@ -791,6 +801,7 @@ export class MatrixHidClient {
     const signal = options?.signal;
 
     this.busy = true;
+    const releaseKeepAlive = acquireTransferKeepAlive();
     let handle: number | null = null;
     let succeeded = false;
 
@@ -920,6 +931,7 @@ export class MatrixHidClient {
           await sleep(180);
         }
       }
+      releaseKeepAlive();
       this.busy = false;
     }
   }
