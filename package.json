@@ -1,0 +1,43 @@
+{
+  "name": "key-pane",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "tsc -b && vp build",
+    "build:wasm": "cargo build --manifest-path wasm-kernel/Cargo.toml --release --target wasm32-unknown-unknown && node -e \"const fs=require('fs');const p='wasm-kernel/target/wasm32-unknown-unknown/release/matrix_optimizer.wasm';fs.copyFileSync(p,'src/lib/wasm/matrix_optimizer.wasm');fs.writeFileSync('src/lib/wasm/matrixOptimizerWasm.ts','// Auto-generated from wasm-kernel/src/lib.rs\\nexport const MATRIX_OPTIMIZER_WASM_BASE64 =\\n  '+JSON.stringify(fs.readFileSync(p).toString('base64'))+';\\n');\"",
+    "lint": "vp lint",
+    "preview": "vp preview"
+  },
+  "dependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@ui-sdk/core": "0.1.0-beta.24",
+    "@ui-sdk/react": "0.1.0-beta.24",
+    "gifenc": "^1.0.3",
+    "lucide-react": "^1.88.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwindcss": "^4.3.5",
+    "three": "^0.187.0",
+    "xz-decompress": "^0.2.3"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.187.0",
+    "@types/w3c-web-hid": "^1.0.7",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "~7.0.2",
+    "vite": "catalog:",
+    "vite-plus": "catalog:"
+  },
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.21.0",
+      "onFail": "download"
+    }
+  }
+}

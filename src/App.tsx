@@ -1,0 +1,1791 @@
+import { FileUp } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { GlassToaster, toast } from "@/components/liquid-glass/glass-toast";
+import {
+  type AppTheme,
+  FloatingHeader,
+  type WorkspaceView,
+} from "@/components/FloatingHeader";
+import {
+  FlashOptimizerModal,
+  type FlashOptimizerTarget,
+} from "@/components/FlashOptimizerModal";
+import { FloatingInspector } from "@/components/FloatingInspector";
+import { StudioStage } from "@/components/StudioStage";
+import {
+  type DevicePreviewRecord,
+  VaultView,
+} from "@/components/VaultView";
+import {
+  type CompiledAnimation,
+  type RenderedStudioBase,
+  compileAnimation,
+  exportFramesToGif,
+  packMxaArchive,
+  parseAmkBinary,
+  renderStudioBaseFrames,
+  triggerDownload,
+  unpackMxaArchive,
+} from "@/lib/amkCodec";
+import { computeBytesHash } from "@/lib/hash";
+import { optimizerWorker } from "@/lib/optimizerWorkerClient";
+import { onWasmOptimizerReady } from "@/lib/wasmOptimizer";
+import {
+  type ConnectedDeviceInfo,
+  type SavedHidDeviceHint,
+  generateAutoFileName,
+  hidClient,
+  sanitizeDosFileName,
+} from "@/lib/hidProtocol";
+import {
+  deleteDevicePreview,
+  deleteLibraryItem,
+  getAllDevicePreviews,
+  getAllLibraryItems,
+  makeDevicePreviewKey,
+  putDevicePreview,
+  putLibraryItem,
+} from "@/lib/libraryDb";
+import {
+  decodeMediaBuffer,
+  detectMediaType,
+  generateThumbnail,
+} from "@/lib/mediaImporter";
+import {
+  DEFAULT_EDIT_SETTINGS,
+  SCREEN_PRESETS,
+  type DecodedFrame,
+  type DeviceFileEntry,
+  type EditSettings,
+  type FitMode,
+  type LibraryItem,
+  type ScreenSpec,
+  type TransferProgress,
+} from "@/types/screen";
+
+const PREVIEW_REF_W = 240;
+const STORAGE_LAST_DEVICE = "matrix-studio:last-device";
+const STORAGE_AUTO_RECONNECT = "matrix-studio:auto-reconnect";
+const STORAGE_MEASURED_BPS = "matrix-studio:measured-bps";
+
+function loadMeasuredSpeedBps(): number {
+  try {
+    const raw = Number(localStorage.getItem(STORAGE_MEASURED_BPS));
+    return Number.isFinite(raw) && raw >= 1000 && raw <= 50_000 ? raw : 4_500;
+  } catch {
+    return 4_500;
+  }
+}
+
+function loadSavedDeviceHint(): SavedHidDeviceHint | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_LAST_DEVICE);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedHidDeviceHint>;
+    if (typeof parsed.vendorId === "number" && typeof parsed.productId === "number") {
+      return {
+        vendorId: parsed.vendorId,
+        productId: parsed.productId,
+        productName: typeof parsed.productName === "string" ? parsed.productName : undefined,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveDeviceHint(hint: SavedHidDeviceHint) {
+  try {
+    localStorage.setItem(STORAGE_LAST_DEVICE, JSON.stringify(hint));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadAutoReconnectPref(): boolean {
+  try {
+    const raw = localStorage.getItem(STORAGE_AUTO_RECONNECT);
+    return raw === null ? true : raw === "1";
+  } catch {
+    return true;
+  }
+}
+
+function computeFitScale(
+  srcW: number,
+  srcH: number,
+  spec: ScreenSpec,
+  mode: "cover" | "contain",
+): number {
+  const holeH = (spec.height / spec.width) * PREVIEW_REF_W;
+  const sx = PREVIEW_REF_W / Math.max(1, srcW);
+  const sy = holeH / Math.max(1, srcH);
+  return Number((mode === "cover" ? Math.max(sx, sy) : Math.min(sx, sy)).toFixed(4));
+}
+
+export function App() {
+  const [theme, setTheme] = useState<AppTheme>("light");
+  const [activeView, setActiveView] = useState<WorkspaceView>("studio");
+
+  // Device & HID State
+  const [connected, setConnected] = useState(false);
+  const [deviceName, setDeviceName] = useState("");
+  const [autoReconnect, setAutoReconnect] = useState<boolean>(loadAutoReconnectPref);
+  const [lastDeviceName, setLastDeviceName] = useState<string>(
+    () => loadSavedDeviceHint()?.productName ?? "",
+  );
+  const [hasAuxDisplay, setHasAuxDisplay] = useState(false);
+  const [detectedSpec, setDetectedSpec] = useState<ScreenSpec | null>(null);
+  const [screenSpec, setScreenSpec] = useState<ScreenSpec>(SCREEN_PRESETS[0]);
+  const [deviceFiles, setDeviceFiles] = useState<DeviceFileEntry[]>([]);
+  const [devicePreviews, setDevicePreviews] = useState<Record<string, DevicePreviewRecord>>({});
+  const [optimizerTarget, setOptimizerTarget] = useState<FlashOptimizerTarget | null>(null);
+  const [batchStatus, setBatchStatus] = useState<string | null>(null);
+  const [loadingFiles, setLoadingFiles] = useState(false);
+  const [transfer, setTransfer] = useState<TransferProgress | null>(null);
+  const [measuredSpeedBps, setMeasuredSpeedBps] = useState<number>(loadMeasuredSpeedBps);
+  const [wasmReadyTick, setWasmReadyTick] = useState(0);
+  const [uploadResetKey, setUploadResetKey] = useState(0);
+
+  // Local Library State
+  const [libraryItems, setLibraryItems] = useState<LibraryItem[]>([]);
+
+  // Active Studio Media State
+  const [sourceFrames, setSourceFrames] = useState<DecodedFrame[]>([]);
+  const [sourceName, setSourceName] = useState("");
+  const [sourceSize, setSourceSize] = useState<{ width: number; height: number } | null>(null);
+  const [sourceRawBuffer, setSourceRawBuffer] = useState<Uint8Array | null>(null);
+  const [sourceMediaType, setSourceMediaType] = useState("image/gif");
+  const [decodingPercent, setDecodingPercent] = useState<number | null>(null);
+  const [settings, setSettings] = useState<EditSettings>({
+    ...DEFAULT_EDIT_SETTINGS,
+    targetFps: 15,
+    deduplicateFrames: true,
+  });
+  const [targetFileName, setTargetFileName] = useState(() => generateAutoFileName("M"));
+  const [renderedBase, setRenderedBase] = useState<RenderedStudioBase | null>(null);
+  const [compiled, setCompiled] = useState<CompiledAnimation | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
+
+  const abortRef = useRef<AbortController | null>(null);
+  const hiddenFileInputRef = useRef<HTMLInputElement | null>(null);
+  // Maps SHA-256 contentHash -> library item name for instant deduplication
+  const libraryHashMapRef = useRef<Map<string, string>>(new Map());
+  const autoReconnectRef = useRef(autoReconnect);
+  const manualDisconnectRef = useRef(false);
+
+  useEffect(() => {
+    autoReconnectRef.current = autoReconnect;
+    try {
+      localStorage.setItem(STORAGE_AUTO_RECONNECT, autoReconnect ? "1" : "0");
+    } catch {
+      // Ignore storage errors
+    }
+  }, [autoReconnect]);
+
+  const isTransferring =
+    transfer !== null &&
+    (transfer.phase === "opening" ||
+      transfer.phase === "transferring" ||
+      transfer.phase === "closing");
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
+  }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key.toLowerCase() === "t") {
+        setTheme((prev) => (prev === "light" ? "dark" : "light"));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    void getAllLibraryItems()
+      .then(async (items) => {
+        const hydrated: LibraryItem[] = [];
+        const hashMap = new Map<string, string>();
+        for (const item of items) {
+          let hash = item.contentHash;
+          if (!hash && item.originalBuffer.length > 0) {
+            hash = await computeBytesHash(item.originalBuffer);
+            const updated = { ...item, contentHash: hash };
+            void putLibraryItem(updated).catch(() => {});
+            hydrated.push(updated);
+          } else {
+            hydrated.push(item);
+          }
+          if (hash && !hashMap.has(hash)) {
+            hashMap.set(hash, item.name);
+          }
+        }
+        libraryHashMapRef.current = hashMap;
+        setLibraryItems(hydrated);
+      })
+      .catch(() => {});
+
+    // Hydrate cached keyboard flash covers & live animations from IndexedDB
+    void getAllDevicePreviews()
+      .then((entries) => {
+        const map: Record<string, DevicePreviewRecord> = {};
+        for (const e of entries) {
+          let frames: DecodedFrame[] = [];
+          if (e.isFullAnim && e.rawBytes.length > 0) {
+            try {
+              frames = parseAmkBinary(e.rawBytes).frames;
+            } catch {
+              frames = [];
+            }
+          }
+          map[e.key] = {
+            key: e.key,
+            width: e.width,
+            height: e.height,
+            totalFrames: e.totalFrames,
+            isFullAnim: e.isFullAnim && frames.length > 0,
+            thumbnail: e.thumbnail,
+            frames,
+            rawBytes: e.rawBytes,
+            contentHash: e.contentHash,
+          };
+        }
+        setDevicePreviews(map);
+      })
+      .catch(() => {});
+
+    hidClient.onDisconnect(() => {
+      setConnected(false);
+      setDeviceName("");
+      setDeviceFiles([]);
+      setHasAuxDisplay(false);
+      setDetectedSpec(null);
+      setTransfer(null);
+      toast.warning("键盘已断开连接");
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isTransferring) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "正在与键盘闪存通信，强行关闭可能导致文件损坏！";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isTransferring]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_MEASURED_BPS, String(Math.round(measuredSpeedBps)));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [measuredSpeedBps]);
+
+  useEffect(() => {
+    return onWasmOptimizerReady(() => {
+      setWasmReadyTick((t) => t + 1);
+    });
+  }, []);
+
+  // Stage A: Non-blocking time-sliced visual render cache (ONLY runs when crop/rotate/filter/spec changes,
+  // NEVER re-runs when user scrubs compression sliders!)
+  useEffect(() => {
+    if (sourceFrames.length === 0) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void renderStudioBaseFrames(
+        sourceFrames,
+        screenSpec,
+        {
+          fitMode: settings.fitMode,
+          cropX: settings.cropX,
+          cropY: settings.cropY,
+          cropScale: settings.cropScale,
+          cropScaleY: settings.cropScaleY,
+          rotation: settings.rotation,
+          brightness: settings.brightness,
+          contrast: settings.contrast,
+          invert: settings.invert,
+          pixelated: settings.pixelated,
+          dither: settings.dither,
+          bgColor: settings.bgColor,
+        },
+        () => cancelled,
+      ).then((base) => {
+        if (cancelled || !base) return;
+        optimizerWorker.uploadSession(
+          "studio",
+          base.rgb565Frames,
+          base.baseDelays,
+          base.width,
+          base.height,
+          base.magic,
+          false,
+        );
+        setRenderedBase(base);
+      });
+    }, 65);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    sourceFrames,
+    screenSpec,
+    settings.fitMode,
+    settings.cropX,
+    settings.cropY,
+    settings.cropScale,
+    settings.cropScaleY,
+    settings.rotation,
+    settings.brightness,
+    settings.contrast,
+    settings.invert,
+    settings.pixelated,
+    settings.dither,
+    settings.bgColor,
+    wasmReadyTick,
+  ]);
+
+  // Stage B: Zero-jank off-main-thread Rust WebAssembly Worker compression
+  useEffect(() => {
+    if (sourceFrames.length === 0 || !renderedBase) return;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      void optimizerWorker
+        .optimize("studio", {
+          trimStart: settings.trimStart,
+          trimEnd: settings.trimEnd,
+          speed: settings.speed,
+          targetFps: settings.targetFps,
+          deduplicateFrames: settings.deduplicateFrames,
+          similarityThreshold: settings.similarityThreshold,
+          maxFrames: settings.maxFrames,
+          autoLoopTrim: settings.autoLoopTrim,
+          dither: settings.dither,
+        })
+        .then((res) => {
+          if (cancelled) return;
+          if (!res) {
+            // Fallback to main-thread compile only if Worker isn't supported
+            if (typeof Worker === "undefined") {
+              setCompiled(compileAnimation(sourceFrames, screenSpec, settings, measuredSpeedBps));
+            }
+            return;
+          }
+          const binary = new Uint8Array(res.binary);
+          const previewFrames: DecodedFrame[] = res.keptIndices.map((idx, k) => ({
+            delay: res.delays[k],
+            imageData: renderedBase.previewImages[idx] ?? renderedBase.previewImages[0],
+          }));
+          const totalMs = res.delays.reduce((sum, d) => sum + d, 0);
+          const durationSec = totalMs / 1000;
+          const effectiveFps = durationSec > 0 ? res.keptIndices.length / durationSec : 0;
+
+          setCompiled({
+            binary,
+            previewFrames,
+            stats: {
+              totalBytes: binary.length,
+              rawFrameCount: res.rawFrameCount,
+              outputFrameCount: res.keptIndices.length,
+              dedupedCount: res.mergedSimilarCount + res.motionPrunedCount + res.loopTrimmedCount,
+              loopTrimmedCount: res.loopTrimmedCount,
+              usedWasm: res.usedWasm,
+              durationSec,
+              effectiveFps,
+              estimatedUploadSec: Math.max(0.5, binary.length / Math.max(1000, measuredSpeedBps)),
+            },
+          });
+        });
+    }, 24);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [
+    renderedBase,
+    sourceFrames,
+    screenSpec,
+    settings,
+    measuredSpeedBps,
+  ]);
+
+  const activeCompiled = sourceFrames.length > 0 ? compiled : null;
+
+  const refreshDeviceFiles = useCallback(async (silent = false) => {
+    if (!hidClient.isConnected) return;
+    setLoadingFiles(true);
+    try {
+      const files = await hidClient.listFiles();
+      setDeviceFiles(files);
+      if (!silent) {
+        toast.success(`已刷新键盘闪存（${files.length} 个文件）`);
+      }
+    } catch (err) {
+      if (!silent) {
+        toast.error("读取文件列表失败", {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      setLoadingFiles(false);
+    }
+  }, []);
+
+  const applyConnectedDevice = useCallback(
+    async (info: ConnectedDeviceInfo, isAuto: boolean) => {
+      manualDisconnectRef.current = false;
+      setConnected(true);
+      setDeviceName(info.productName);
+      setLastDeviceName(info.productName);
+      setHasAuxDisplay(info.hasAuxDisplay);
+      saveDeviceHint({
+        vendorId: info.vendorId,
+        productId: info.productId,
+        productName: info.productName,
+      });
+      if (info.screenSpec.source === "device") {
+        setDetectedSpec(info.screenSpec);
+        setScreenSpec(info.screenSpec);
+      }
+      toast.success(isAuto ? `已自动连回上次设备：${info.productName}` : `已连接 ${info.productName}`, {
+        description: `屏幕规格：${info.screenSpec.width}×${info.screenSpec.height} (${info.screenSpec.magic})`,
+      });
+      await refreshDeviceFiles(true);
+    },
+    [refreshDeviceFiles],
+  );
+
+  // Silent auto-reconnect to last authorized keyboard on load + USB hot-plug auto-reconnect
+  useEffect(() => {
+    let cancelled = false;
+    let hotPlugTimer: number | null = null;
+
+    if (autoReconnectRef.current) {
+      const hint = loadSavedDeviceHint();
+      void hidClient.tryAutoReconnect(hint).then((info) => {
+        if (!cancelled && info) {
+          void applyConnectedDevice(info, true);
+        }
+      });
+    }
+
+    const unsubscribe = hidClient.onHotPlug((device) => {
+      if (!autoReconnectRef.current || hidClient.isConnected) return;
+      if (hotPlugTimer !== null) clearTimeout(hotPlugTimer);
+      // Wait briefly for keyboard MCU Raw HID interface to finish USB enumeration
+      hotPlugTimer = window.setTimeout(() => {
+        if (cancelled || !autoReconnectRef.current || hidClient.isConnected) return;
+        const hint = loadSavedDeviceHint();
+        void hidClient.tryAutoReconnect(hint, device).then((info) => {
+          if (!cancelled && info) {
+            void applyConnectedDevice(info, true);
+          }
+        });
+      }, 380);
+    });
+
+    return () => {
+      cancelled = true;
+      if (hotPlugTimer !== null) clearTimeout(hotPlugTimer);
+      unsubscribe();
+    };
+  }, [applyConnectedDevice]);
+
+  const handleConnect = async (): Promise<boolean> => {
+    try {
+      const info = await hidClient.connect();
+      await applyConnectedDevice(info, false);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "CANCELLED") {
+        toast.error("连接设备失败", { description: msg });
+      }
+      return false;
+    }
+  };
+
+  const handleToggleAutoReconnect = () => {
+    setAutoReconnect((prev) => {
+      const next = !prev;
+      if (next) {
+        toast.success("已开启自动连回上次设备");
+        if (!hidClient.isConnected) {
+          const hint = loadSavedDeviceHint();
+          void hidClient.tryAutoReconnect(hint).then((info) => {
+            if (info) void applyConnectedDevice(info, true);
+          });
+        }
+      } else {
+        toast.info("已关闭自动连回");
+      }
+      return next;
+    });
+  };
+
+  const handleDisconnect = async () => {
+    manualDisconnectRef.current = true;
+    await hidClient.disconnect();
+    setConnected(false);
+    setDeviceName("");
+    setDeviceFiles([]);
+    setDetectedSpec(null);
+    setHasAuxDisplay(false);
+    toast.info("已断开键盘连接");
+  };
+
+  const handleSyncTime = async () => {
+    try {
+      await hidClient.syncDateTime();
+      toast.success("键盘辅助屏时间同步成功");
+    } catch (err) {
+      toast.error("时间同步失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const loadDecodedIntoEditor = useCallback(
+    (
+      name: string,
+      bytes: Uint8Array,
+      mediaType: string,
+      frames: DecodedFrame[],
+      width: number,
+      height: number,
+      blueprint?: LibraryItem["blueprint"],
+    ) => {
+      setSourceFrames(frames);
+      setSourceName(name);
+      setSourceSize({ width, height });
+      setSourceRawBuffer(bytes);
+      setSourceMediaType(mediaType);
+      setUploadResetKey((k) => k + 1);
+
+      if (blueprint) {
+        setSettings({
+          ...DEFAULT_EDIT_SETTINGS,
+          cropX: blueprint.cropX,
+          cropY: blueprint.cropY,
+          cropScale: blueprint.cropScale,
+          cropScaleY: blueprint.cropScaleY,
+          rotation: blueprint.rotation ?? 0,
+          speed: blueprint.animSpeed,
+          brightness: blueprint.animBrightness,
+          contrast: blueprint.animContrast ?? 100,
+          invert: blueprint.animInverted,
+          fitMode: blueprint.fitMode ?? "cover",
+          targetFps: blueprint.targetFps ?? 15,
+          deduplicateFrames: blueprint.deduplicateFrames ?? true,
+          similarityThreshold: blueprint.similarityThreshold ?? 0,
+          autoLoopTrim: blueprint.autoLoopTrim ?? true,
+          maxFrames: blueprint.maxFrames ?? 255,
+          dither: blueprint.dither ?? false,
+          pixelated: blueprint.pixelated ?? false,
+          bgColor: blueprint.bgColor ?? "#000000",
+          trimStart: 0,
+          trimEnd: Math.max(0, frames.length - 1),
+        });
+      } else {
+        const autoScale = computeFitScale(width, height, screenSpec, "cover");
+        setSettings({
+          ...DEFAULT_EDIT_SETTINGS,
+          fitMode: "cover",
+          cropX: 0,
+          cropY: 0,
+          cropScale: autoScale,
+          targetFps: frames.length > 20 ? 15 : 0,
+          deduplicateFrames: true,
+          trimStart: 0,
+          trimEnd: Math.max(0, frames.length - 1),
+        });
+      }
+
+      setTargetFileName(generateAutoFileName("M"));
+      setActiveView("studio");
+    },
+    [screenSpec],
+  );
+
+  /**
+   * Saves an item into the Local Library with SHA-256 content-hash deduplication.
+   * Identical binary content (even under different filenames) is skipped cleanly.
+   */
+  const archiveItemWithHashDedup = useCallback(
+    async (
+      draft: Omit<LibraryItem, "id" | "contentHash">,
+      precomputedHash?: string,
+    ): Promise<{ added: boolean; duplicateName?: string; item?: LibraryItem; hash: string }> => {
+      const hash = precomputedHash || (await computeBytesHash(draft.originalBuffer));
+      const existingName = libraryHashMapRef.current.get(hash);
+      if (existingName && !draft.isPreset) {
+        return { added: false, duplicateName: existingName, hash };
+      }
+
+      const fullItem: LibraryItem = {
+        ...draft,
+        id: `lib_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        contentHash: hash,
+      };
+      if (!draft.isPreset) {
+        libraryHashMapRef.current.set(hash, fullItem.name);
+      }
+      await putLibraryItem(fullItem);
+      setLibraryItems((prev) => [fullItem, ...prev]);
+      return { added: true, item: fullItem, hash };
+    },
+    [],
+  );
+
+  const handleImportLocalFiles = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      let importedCount = 0;
+      let dedupSkipped = 0;
+      let lastItem: {
+        name: string;
+        originalBuffer: Uint8Array;
+        type: string;
+        blueprint?: LibraryItem["blueprint"];
+      } | null = null;
+      let lastDecoded: {
+        frames: DecodedFrame[];
+        width: number;
+        height: number;
+        mediaType: string;
+        truncatedWarning?: string;
+      } | null = null;
+
+      setDecodingPercent(0);
+      try {
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i];
+          const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+
+          if (ext === "mxa" || ext === "mxal") {
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            const entries = unpackMxaArchive(bytes);
+            for (const entry of entries) {
+              const res = await archiveItemWithHashDedup(entry);
+              if (res.added) importedCount++;
+              else dedupSkipped++;
+              lastItem = entry;
+            }
+            continue;
+          }
+
+          if (file.size > 60 * 1024 * 1024) {
+            toast.warning(`跳过超大文件: ${file.name} (> 60MB)`);
+            continue;
+          }
+
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const mediaType = detectMediaType(bytes, file.name, file.type);
+          const decoded = await decodeMediaBuffer(bytes, mediaType, (pct) => {
+            setDecodingPercent(Math.round(((i + pct / 100) / files.length) * 100));
+          });
+
+          const thumb = decoded.frames[0] ? generateThumbnail(decoded.frames[0].imageData) : "";
+          const draft: Omit<LibraryItem, "id" | "contentHash"> = {
+            name: file.name,
+            timestamp: Date.now(),
+            size: bytes.length,
+            type: decoded.mediaType,
+            originalW: decoded.width,
+            originalH: decoded.height,
+            frameCount: decoded.frames.length,
+            thumbnail: thumb,
+            originalBuffer: bytes,
+            isPreset: false,
+          };
+
+          const res = await archiveItemWithHashDedup(draft);
+          if (res.added) importedCount++;
+          else dedupSkipped++;
+          lastItem = draft;
+          lastDecoded = decoded;
+        }
+
+        if (lastItem) {
+          if (lastDecoded) {
+            loadDecodedIntoEditor(
+              lastItem.name,
+              lastItem.originalBuffer,
+              lastDecoded.mediaType,
+              lastDecoded.frames,
+              lastDecoded.width,
+              lastDecoded.height,
+            );
+            if (lastDecoded.truncatedWarning) {
+              toast.warning(lastDecoded.truncatedWarning);
+            }
+          } else {
+            const decoded = await decodeMediaBuffer(lastItem.originalBuffer, lastItem.type);
+            loadDecodedIntoEditor(
+              lastItem.name,
+              lastItem.originalBuffer,
+              decoded.mediaType,
+              decoded.frames,
+              decoded.width,
+              decoded.height,
+              lastItem.blueprint,
+            );
+          }
+          if (dedupSkipped > 0 && importedCount > 0) {
+            toast.success(`已新增 ${importedCount} 个素材，哈希去重跳过 ${dedupSkipped} 个重复文件`);
+          } else if (dedupSkipped > 0) {
+            toast.info(`已载入编辑（本地库已存在相同内容，自动哈希去重）`);
+          } else {
+            toast.success(`已载入 ${importedCount} 个素材`);
+          }
+        }
+      } catch (err) {
+        toast.error("解析文件失败", {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setDecodingPercent(null);
+      }
+    },
+    [archiveItemWithHashDedup, loadDecodedIntoEditor],
+  );
+
+  const handleSelectLibraryItem = async (item: LibraryItem) => {
+    setActiveView("studio");
+    setDecodingPercent(0);
+    try {
+      const decoded = await decodeMediaBuffer(item.originalBuffer, item.type, (p) =>
+        setDecodingPercent(p),
+      );
+      loadDecodedIntoEditor(
+        item.name,
+        item.originalBuffer,
+        decoded.mediaType,
+        decoded.frames,
+        decoded.width,
+        decoded.height,
+        item.blueprint,
+      );
+    } catch (err) {
+      toast.error("加载素材失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setDecodingPercent(null);
+    }
+  };
+
+  const cacheDeviceBytes = useCallback(
+    async (file: DeviceFileEntry, bytes: Uint8Array, isFullAnim: boolean) => {
+      const parsed = parseAmkBinary(bytes);
+      const thumb = parsed.frames[0] ? generateThumbnail(parsed.frames[0].imageData) : "";
+      const key = makeDevicePreviewKey(file.name, file.size);
+      const full = isFullAnim || parsed.frames.length >= parsed.declaredFrameCount;
+      const contentHash = full ? await computeBytesHash(bytes) : undefined;
+      const record: DevicePreviewRecord = {
+        key,
+        width: parsed.width,
+        height: parsed.height,
+        totalFrames: parsed.declaredFrameCount || parsed.frames.length,
+        isFullAnim: full,
+        thumbnail: thumb,
+        frames: parsed.frames,
+        rawBytes: bytes,
+        contentHash,
+      };
+      setDevicePreviews((prev) => ({ ...prev, [key]: record }));
+      await putDevicePreview({
+        key,
+        name: file.name,
+        size: file.size,
+        width: record.width,
+        height: record.height,
+        totalFrames: record.totalFrames,
+        isFullAnim: record.isFullAnim,
+        thumbnail: record.thumbnail,
+        rawBytes: bytes,
+        contentHash,
+        updatedAt: Date.now(),
+      }).catch(() => {});
+
+      // Auto-archive every complete keyboard flash animation to Local Library with SHA-256 deduplication!
+      if (full && contentHash) {
+        await archiveItemWithHashDedup(
+          {
+            name: file.name,
+            timestamp: Date.now(),
+            size: bytes.length,
+            type: "amk_bin",
+            originalW: record.width,
+            originalH: record.height,
+            frameCount: record.totalFrames,
+            thumbnail: record.thumbnail,
+            originalBuffer: bytes,
+            isPreset: false,
+          },
+          contentHash,
+        ).catch(() => {});
+      }
+
+      return record;
+    },
+    [archiveItemWithHashDedup],
+  );
+
+  /**
+   * Batch ultra-fast cover scan: reads ONLY 20B header + Frame 0 (~32KB) per file!
+   */
+  const handleScanAllDeviceCovers = async () => {
+    const targets = deviceFiles.filter((f) => {
+      if (f.isSystem) return false;
+      const existing = devicePreviews[makeDevicePreviewKey(f.name, f.size)];
+      return !existing?.thumbnail;
+    });
+    if (targets.length === 0) {
+      toast.info("全部闪存文件封面已加载完毕");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let doneCount = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const file = targets[i];
+        setBatchStatus(`扫描封面 ${i + 1}/${targets.length} · ${file.name}`);
+        const { bytes, isFullFile } = await hidClient.readFileFirstFrame(
+          file,
+          (p) => {
+            setTransfer({
+              ...p,
+              message: `扫描封面 (${i + 1}/${targets.length}) ${file.name}`,
+            });
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          controller.signal,
+        );
+        try {
+          await cacheDeviceBytes(file, bytes, isFullFile);
+          doneCount++;
+        } catch {
+          // Skip non-ANIM binary files gracefully
+        }
+      }
+      toast.success(`已完成 ${doneCount} 个闪存封面扫描`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.info(`已中止扫描（已缓存 ${doneCount} 个封面）`);
+      } else {
+        toast.error("批量扫描失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+      setBatchStatus(null);
+    }
+  };
+
+  /**
+   * Batch full animation load: reads all frames for every uncached flash file so all cards animate live!
+   */
+  const handleLoadAllDeviceAnimations = async () => {
+    const targets = deviceFiles.filter((f) => {
+      if (f.isSystem) return false;
+      const existing = devicePreviews[makeDevicePreviewKey(f.name, f.size)];
+      return !existing?.isFullAnim;
+    });
+    if (targets.length === 0) {
+      toast.info("全部闪存动图已在本地缓存并实时播放中");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let doneCount = 0;
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const file = targets[i];
+        setBatchStatus(`加载动图 ${i + 1}/${targets.length} · ${file.name}`);
+        const bytes = await hidClient.readFile(
+          file,
+          (p) => {
+            setTransfer({
+              ...p,
+              message: `加载动图 (${i + 1}/${targets.length}) ${file.name}`,
+            });
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          controller.signal,
+        );
+        try {
+          await cacheDeviceBytes(file, bytes, true);
+          doneCount++;
+        } catch {
+          // Skip invalid files
+        }
+      }
+      toast.success(`已加载并缓存 ${doneCount} 个闪存动图`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.info(`已中止加载（已缓存 ${doneCount} 个动图）`);
+      } else {
+        toast.error("加载全部动图失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+      setBatchStatus(null);
+    }
+  };
+
+  /**
+   * 1-click backup of all keyboard flash animations into Local Library with SHA-256 hash deduplication.
+   * Reuses already-cached full binaries without redundant HID reads!
+   */
+  const handleSyncAllDeviceToLibrary = async () => {
+    const targets = deviceFiles.filter((f) => !f.isSystem);
+    if (targets.length === 0) {
+      toast.info("键盘闪存中没有可备份的动画文件");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let addedCount = 0;
+    let dupCount = 0;
+
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const file = targets[i];
+        const key = makeDevicePreviewKey(file.name, file.size);
+        const existing = devicePreviews[key];
+
+        if (existing?.isFullAnim && existing.rawBytes.length > 0) {
+          const res = await archiveItemWithHashDedup(
+            {
+              name: file.name,
+              timestamp: Date.now(),
+              size: existing.rawBytes.length,
+              type: "amk_bin",
+              originalW: existing.width,
+              originalH: existing.height,
+              frameCount: existing.totalFrames,
+              thumbnail: existing.thumbnail,
+              originalBuffer: existing.rawBytes,
+              isPreset: false,
+            },
+            existing.contentHash,
+          );
+          if (res.added) addedCount++;
+          else dupCount++;
+          continue;
+        }
+
+        setBatchStatus(`同步备份 ${i + 1}/${targets.length} · ${file.name}`);
+        const bytes = await hidClient.readFile(
+          file,
+          (p) => {
+            setTransfer({
+              ...p,
+              message: `同步到本地库 (${i + 1}/${targets.length}) ${file.name}`,
+            });
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          controller.signal,
+        );
+        try {
+          const hash = await computeBytesHash(bytes);
+          const existedBefore = libraryHashMapRef.current.has(hash);
+          await cacheDeviceBytes(file, bytes, true);
+          if (existedBefore) dupCount++;
+          else addedCount++;
+        } catch {
+          // Skip non-animation binary files
+        }
+      }
+
+      if (addedCount > 0 && dupCount > 0) {
+        toast.success(`已转存到本地收藏库：新增 ${addedCount} 个，哈希去重跳过 ${dupCount} 个`);
+      } else if (addedCount > 0) {
+        toast.success(`已将 ${addedCount} 个闪存动画转存到本地收藏库`);
+      } else {
+        toast.info(`全部 ${dupCount} 个文件已在本地收藏库中（SHA-256 哈希去重）`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.info(`已中止同步（已新增 ${addedCount} 个，去重 ${dupCount} 个）`);
+      } else {
+        toast.error("同步到本地库失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+      setBatchStatus(null);
+    }
+  };
+
+  const handleArchiveSingleDeviceFile = async (file: DeviceFileEntry) => {
+    const key = makeDevicePreviewKey(file.name, file.size);
+    const cached = devicePreviews[key];
+
+    if (cached?.isFullAnim && cached.rawBytes.length > 0) {
+      const res = await archiveItemWithHashDedup(
+        {
+          name: file.name,
+          timestamp: Date.now(),
+          size: cached.rawBytes.length,
+          type: "amk_bin",
+          originalW: cached.width,
+          originalH: cached.height,
+          frameCount: cached.totalFrames,
+          thumbnail: cached.thumbnail,
+          originalBuffer: cached.rawBytes,
+          isPreset: false,
+        },
+        cached.contentHash,
+      );
+      if (res.added) toast.success(`已转存 ${file.name} 到本地收藏库`);
+      else toast.info(`本地库已存在相同内容（${res.duplicateName}），已自动哈希去重`);
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const bytes = await hidClient.readFile(
+        file,
+        (p) => {
+          setTransfer(p);
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        controller.signal,
+      );
+      const hash = await computeBytesHash(bytes);
+      const existedName = libraryHashMapRef.current.get(hash);
+      await cacheDeviceBytes(file, bytes, true);
+      if (existedName) {
+        toast.info(`本地库已存在相同内容（${existedName}），已自动哈希去重`);
+      } else {
+        toast.success(`已转存 ${file.name} 到本地收藏库`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "ABORTED") toast.error("转存失败", { description: msg });
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  const handleLoadSingleDeviceAnim = async (file: DeviceFileEntry) => {
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const bytes = await hidClient.readFile(
+        file,
+        (p) => {
+          setTransfer(p);
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        controller.signal,
+      );
+      await cacheDeviceBytes(file, bytes, true);
+      toast.success(`已加载 ${file.name} 完整动图`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") toast.info("已中止加载");
+      else toast.error("读取动图失败", { description: msg });
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  const handleOpenDeviceFileInStudio = async (file: DeviceFileEntry) => {
+    const key = makeDevicePreviewKey(file.name, file.size);
+    const cached = devicePreviews[key];
+    // Instant 0ms open if full animation is already cached!
+    if (cached?.isFullAnim && cached.frames.length > 0) {
+      loadDecodedIntoEditor(
+        file.name,
+        cached.rawBytes,
+        "amk_bin",
+        cached.frames,
+        cached.width,
+        cached.height,
+      );
+      setTargetFileName(sanitizeDosFileName(file.name));
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const bytes = await hidClient.readFile(
+        file,
+        (p) => {
+          setTransfer(p);
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        controller.signal,
+      );
+
+      setDecodingPercent(50);
+      const record = await cacheDeviceBytes(file, bytes, true);
+      loadDecodedIntoEditor(
+        file.name,
+        bytes,
+        "amk_bin",
+        record.frames,
+        record.width,
+        record.height,
+      );
+      setTargetFileName(sanitizeDosFileName(file.name));
+      toast.success(`已载入 ${file.name}（${record.frames.length} 帧）`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.info("已安全中止读取");
+      } else {
+        toast.error("读取键盘文件失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+      setDecodingPercent(null);
+    }
+  };
+
+  const handleExportDeviceFileGif = async (file: DeviceFileEntry) => {
+    const key = makeDevicePreviewKey(file.name, file.size);
+    const cached = devicePreviews[key];
+    let frames = cached?.isFullAnim ? cached.frames : null;
+
+    if (!frames) {
+      const controller = new AbortController();
+      abortRef.current = controller;
+      try {
+        const bytes = await hidClient.readFile(
+          file,
+          (p) => {
+            setTransfer(p);
+            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+          },
+          controller.signal,
+        );
+        const record = await cacheDeviceBytes(file, bytes, true);
+        frames = record.frames;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg !== "ABORTED") toast.error("读取文件失败", { description: msg });
+        return;
+      } finally {
+        abortRef.current = null;
+        setTransfer(null);
+      }
+    }
+
+    if (frames && frames.length > 0) {
+      const gifBytes = exportFramesToGif(frames);
+      const base = file.name.replace(/\.[^.]+$/, "");
+      triggerDownload(gifBytes, `${base}.gif`, "image/gif");
+      toast.success(`已导出 ${base}.gif`);
+    }
+  };
+
+  const handleDownloadDeviceFileRaw = async (file: DeviceFileEntry) => {
+    const key = makeDevicePreviewKey(file.name, file.size);
+    const cached = devicePreviews[key];
+    if (cached?.isFullAnim && cached.rawBytes.length === file.size) {
+      triggerDownload(cached.rawBytes, file.name);
+      toast.success(`已导出原始文件 ${file.name}`);
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const bytes = await hidClient.readFile(
+        file,
+        (p) => {
+          setTransfer(p);
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        controller.signal,
+      );
+      await cacheDeviceBytes(file, bytes, true).catch(() => {});
+      triggerDownload(bytes, file.name);
+      toast.success(`已导出原始文件 ${file.name}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.info("已中止下载");
+      } else {
+        toast.error("提取失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  const handleOptimizeDeviceFile = async (file: DeviceFileEntry) => {
+    const key = makeDevicePreviewKey(file.name, file.size);
+    const cached = devicePreviews[key];
+
+    if (cached?.isFullAnim && cached.frames.length > 0) {
+      let magic: ScreenSpec["magic"] = "ANIM";
+      try {
+        magic = parseAmkBinary(cached.rawBytes).magic;
+      } catch {
+        magic = "ANIM";
+      }
+      setOptimizerTarget({
+        file,
+        width: cached.width,
+        height: cached.height,
+        magic,
+        frames: cached.frames,
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      const bytes = await hidClient.readFile(
+        file,
+        (p) => {
+          setTransfer({ ...p, message: `读取 ${file.name} 准备智能优化...` });
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        controller.signal,
+      );
+      const parsed = parseAmkBinary(bytes);
+      await cacheDeviceBytes(file, bytes, true);
+      setOptimizerTarget({
+        file,
+        width: parsed.width,
+        height: parsed.height,
+        magic: parsed.magic,
+        frames: parsed.frames,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== "ABORTED") {
+        toast.error("读取文件失败", { description: msg });
+      }
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  /**
+   * Safe in-place replacement on keyboard flash:
+   * 1. Delete old oversized file first to free flash blocks.
+   * 2. Write optimized binary under the exact same filename.
+   * 3. Update local preview cache & refresh file list.
+   */
+  const handleConfirmReplaceOptimized = async (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+  ) => {
+    setOptimizerTarget(null);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const oldKey = makeDevicePreviewKey(file.name, file.size);
+
+    try {
+      // 1. Delete old file to reclaim flash space
+      setTransfer({
+        phase: "opening",
+        direction: "upload",
+        fileName: file.name,
+        transferredBytes: 0,
+        totalBytes: optimizedBinary.length,
+        percent: 0,
+        bytesPerSec: 0,
+        etaSeconds: 0,
+        retries: 0,
+        message: `正在清理旧文件 ${file.name}...`,
+      });
+      await hidClient.deleteFile(file.index);
+      await deleteDevicePreview(oldKey).catch(() => {});
+      setDevicePreviews((prev) => {
+        const next = { ...prev };
+        delete next[oldKey];
+        return next;
+      });
+
+      // 2. Upload newly optimized binary with same filename
+      await hidClient.uploadFile(file.name, optimizedBinary, {
+        refreshDisplay: true,
+        onProgress: (p) => {
+          setTransfer({ ...p, message: `正在写入优化版 ${file.name}...` });
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        signal: controller.signal,
+      });
+
+      // 3. Cache optimized preview immediately
+      const updatedFile: DeviceFileEntry = {
+        ...file,
+        size: optimizedBinary.length,
+      };
+      await cacheDeviceBytes(updatedFile, optimizedBinary, true);
+      const savedPct = Math.max(
+        0,
+        Math.round((1 - optimizedBinary.length / Math.max(1, file.size)) * 100),
+      );
+      toast.success(`替换写入成功：${file.name}`, {
+        description: `已优化至 ${optimizedFrames.length} 帧（体积减少 ${savedPct}%）`,
+      });
+      await refreshDeviceFiles(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.warning("已中止写入（旧文件已删除，可重新写入）");
+      } else {
+        toast.error("替换写入失败", { description: msg });
+      }
+      await refreshDeviceFiles(true);
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  const handleDeleteDeviceFile = async (file: DeviceFileEntry) => {
+    try {
+      await hidClient.deleteFile(file.index);
+      const key = makeDevicePreviewKey(file.name, file.size);
+      setDevicePreviews((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      await deleteDevicePreview(key).catch(() => {});
+      toast.success(`已删除 ${file.name}`);
+      await refreshDeviceFiles(true);
+    } catch (err) {
+      toast.error("删除失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleUploadOrConnect = async () => {
+    if (!connected) {
+      const ok = await handleConnect();
+      if (!ok) throw new Error("未选择设备");
+    }
+    if (!activeCompiled) throw new Error("无待写入动画");
+
+    const safeName = sanitizeDosFileName(targetFileName);
+    setTargetFileName(safeName);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      await hidClient.uploadFile(safeName, activeCompiled.binary, {
+        refreshDisplay: true,
+        onProgress: (p) => {
+          setTransfer(p);
+          if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+        },
+        signal: controller.signal,
+      });
+
+      toast.success(`写入成功：${safeName}`, {
+        description: "已写入键盘闪存（部分型号需重插 USB 或切换屏幕生效）",
+      });
+      await refreshDeviceFiles(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "ABORTED") {
+        toast.warning("已安全中止写入并关闭闪存通道");
+      } else {
+        toast.error("写入失败", { description: msg });
+      }
+      throw err;
+    } finally {
+      abortRef.current = null;
+      setTransfer(null);
+    }
+  };
+
+  const handleExportCrs = () => {
+    if (!activeCompiled) return;
+    const safeName = sanitizeDosFileName(targetFileName);
+    triggerDownload(activeCompiled.binary, safeName);
+    toast.success(`已导出 ${safeName}`);
+  };
+
+  const handleExportGif = () => {
+    if (!activeCompiled || activeCompiled.previewFrames.length === 0) return;
+    try {
+      const gifBytes = exportFramesToGif(activeCompiled.previewFrames);
+      const base = (sourceName || "matrix_anim").replace(/\.[^.]+$/, "");
+      triggerDownload(gifBytes, `${base}_${screenSpec.width}x${screenSpec.height}.gif`, "image/gif");
+      toast.success("已转换并导出标准 GIF 动图");
+    } catch (err) {
+      toast.error("导出 GIF 失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSavePresetToLibrary = async () => {
+    if (
+      !sourceRawBuffer ||
+      !activeCompiled ||
+      activeCompiled.previewFrames.length === 0 ||
+      !sourceSize
+    ) {
+      return;
+    }
+    try {
+      const thumb = generateThumbnail(activeCompiled.previewFrames[0].imageData);
+      const cleanBase = (sourceName || "未命名动画").replace(/_已调参$/, "");
+      const item: LibraryItem = {
+        id: `preset_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        name: `${cleanBase}_已调参`,
+        timestamp: Date.now(),
+        size: sourceRawBuffer.length,
+        type: sourceMediaType,
+        originalW: sourceSize.width,
+        originalH: sourceSize.height,
+        frameCount: activeCompiled.stats.outputFrameCount,
+        thumbnail: thumb,
+        originalBuffer: sourceRawBuffer,
+        isPreset: true,
+        blueprint: {
+          cropX: settings.cropX,
+          cropY: settings.cropY,
+          cropScale: settings.cropScale,
+          cropScaleY: settings.cropScaleY,
+          rotation: settings.rotation,
+          animSpeed: settings.speed,
+          animBrightness: settings.brightness,
+          animContrast: settings.contrast,
+          animInverted: settings.invert,
+          fitMode: settings.fitMode,
+          targetFps: settings.targetFps,
+          deduplicateFrames: settings.deduplicateFrames,
+          similarityThreshold: settings.similarityThreshold,
+          autoLoopTrim: settings.autoLoopTrim,
+          maxFrames: settings.maxFrames,
+          dither: settings.dither,
+          pixelated: settings.pixelated,
+          bgColor: settings.bgColor,
+        },
+      };
+      await putLibraryItem(item);
+      setLibraryItems((prev) => [item, ...prev]);
+      toast.success("已收藏到本地素材库");
+    } catch (err) {
+      toast.error("保存失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleRenameLibraryItem = async (id: string, newName: string) => {
+    const existing = libraryItems.find((i) => i.id === id);
+    if (!existing) return;
+    const updated = { ...existing, name: newName };
+    await putLibraryItem(updated);
+    setLibraryItems((prev) => prev.map((i) => (i.id === id ? updated : i)));
+    toast.success("已重命名");
+  };
+
+  const handleDeleteLibraryItem = async (id: string) => {
+    const removed = libraryItems.find((i) => i.id === id);
+    await deleteLibraryItem(id);
+    setLibraryItems((prev) => {
+      const next = prev.filter((i) => i.id !== id);
+      if (removed?.contentHash) {
+        const stillExists = next.find((i) => i.contentHash === removed.contentHash);
+        if (stillExists) libraryHashMapRef.current.set(removed.contentHash, stillExists.name);
+        else libraryHashMapRef.current.delete(removed.contentHash);
+      }
+      return next;
+    });
+    toast.info("已移除本地收藏");
+  };
+
+  const handleExportLibraryItem = (item: LibraryItem) => {
+    const bytes = packMxaArchive([item]);
+    const clean = item.name.split(".")[0].replace(/[^a-zA-Z0-9_\u4e00-\u9fa5]/g, "") || "Anim";
+    triggerDownload(bytes, `${clean}.mxa`);
+    toast.success(`已导出 ${clean}.mxa`);
+  };
+
+  const handleExportAllLibrary = () => {
+    if (libraryItems.length === 0) return;
+    const bytes = packMxaArchive(libraryItems);
+    triggerDownload(bytes, "Matrix_Library.mxal");
+    toast.success(`已导出全部 ${libraryItems.length} 个素材 (.mxal)`);
+  };
+
+  const handleApplyFitMode = (mode: FitMode) => {
+    if (!sourceSize) {
+      setSettings((s) => ({ ...s, fitMode: mode }));
+      return;
+    }
+    if (mode === "stretch") {
+      setSettings((s) => ({
+        ...s,
+        fitMode: "stretch",
+        cropX: 0,
+        cropY: 0,
+        cropScaleY: undefined,
+        rotation: 0,
+      }));
+    } else {
+      const nextScale = computeFitScale(sourceSize.width, sourceSize.height, screenSpec, mode);
+      setSettings((s) => ({
+        ...s,
+        fitMode: mode,
+        cropX: 0,
+        cropY: 0,
+        cropScale: nextScale,
+        cropScaleY: undefined,
+        rotation: 0,
+      }));
+    }
+  };
+
+  const handleResetTransform = () => {
+    if (!sourceSize) return;
+    const autoScale = computeFitScale(sourceSize.width, sourceSize.height, screenSpec, "cover");
+    setSettings((s) => ({
+      ...DEFAULT_EDIT_SETTINGS,
+      cropScale: autoScale,
+      trimStart: 0,
+      trimEnd: Math.max(0, sourceFrames.length - 1),
+      targetFps: s.targetFps,
+      deduplicateFrames: s.deduplicateFrames,
+    }));
+  };
+
+  const handleChangeSpec = (nextSpec: ScreenSpec) => {
+    setScreenSpec(nextSpec);
+    if (sourceSize && settings.fitMode !== "stretch") {
+      const nextScale = computeFitScale(
+        sourceSize.width,
+        sourceSize.height,
+        nextSpec,
+        settings.fitMode,
+      );
+      setSettings((s) => ({
+        ...s,
+        cropX: 0,
+        cropY: 0,
+        cropScale: nextScale,
+        cropScaleY: undefined,
+        rotation: 0,
+      }));
+    }
+  };
+
+  return (
+    <div
+      className="grid h-dvh w-screen grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-[#f5f5f7] text-neutral-950 transition-colors duration-300 dark:bg-[#0b0c10] dark:text-neutral-100"
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (!isDragOver) setIsDragOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        if (e.dataTransfer.files?.length) {
+          void handleImportLocalFiles(e.dataTransfer.files);
+        }
+      }}
+    >
+      <FloatingHeader
+        theme={theme}
+        activeView={activeView}
+        onChangeView={setActiveView}
+        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        connected={connected}
+        deviceName={deviceName}
+        lastDeviceName={lastDeviceName}
+        autoReconnect={autoReconnect}
+        onToggleAutoReconnect={handleToggleAutoReconnect}
+        deviceFileCount={deviceFiles.length}
+        libraryCount={libraryItems.length}
+        hasAuxDisplay={hasAuxDisplay}
+        screenSpec={screenSpec}
+        detectedSpec={detectedSpec}
+        isBusy={isTransferring}
+        transfer={transfer}
+        onConnect={async () => {
+          await handleConnect();
+        }}
+        onDisconnect={handleDisconnect}
+        onSyncTime={handleSyncTime}
+        onChangeSpec={handleChangeSpec}
+        onCancelTransfer={() => abortRef.current?.abort()}
+      />
+
+      {/* Seamless Apple Pro App Layout — zero nested cards, zero outer padding bloat */}
+      <main className="flex min-h-0 overflow-hidden">
+        {activeView === "studio" ? (
+          <>
+            <StudioStage
+              theme={theme}
+              connected={connected}
+              sourceFrames={sourceFrames}
+              previewFrames={activeCompiled?.previewFrames ?? []}
+              sourceName={sourceName}
+              sourceSize={sourceSize}
+              screenSpec={screenSpec}
+              settings={settings}
+              stats={activeCompiled?.stats ?? null}
+              decodingPercent={decodingPercent}
+              isBusy={isTransferring}
+              onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
+              onFitCover={() => handleApplyFitMode("cover")}
+              onFitContain={() => handleApplyFitMode("contain")}
+              onResetTransform={handleResetTransform}
+              onOpenFilePicker={() => hiddenFileInputRef.current?.click()}
+              onOpenVault={() => setActiveView("vault")}
+            />
+
+            {sourceFrames.length > 0 && (
+              <FloatingInspector
+                theme={theme}
+                connected={connected}
+                hasMedia={sourceFrames.length > 0}
+                isBusy={isTransferring}
+                screenSpec={screenSpec}
+                settings={settings}
+                stats={activeCompiled?.stats ?? null}
+                rawFrameCount={sourceFrames.length}
+                targetFileName={targetFileName}
+                uploadResetKey={uploadResetKey}
+                onChangeFileName={setTargetFileName}
+                onRegenerateFileName={() => setTargetFileName(generateAutoFileName("M"))}
+                onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
+                onApplyFitMode={handleApplyFitMode}
+                onUploadOrConnect={handleUploadOrConnect}
+                onExportCrs={handleExportCrs}
+                onExportGif={handleExportGif}
+                onSavePreset={handleSavePresetToLibrary}
+              />
+            )}
+          </>
+        ) : (
+          <VaultView
+            connected={connected}
+            isBusy={isTransferring}
+            deviceFiles={deviceFiles}
+            devicePreviews={devicePreviews}
+            loadingFiles={loadingFiles}
+            batchStatus={batchStatus}
+            libraryItems={libraryItems}
+            onConnect={async () => {
+              await handleConnect();
+            }}
+            onRefreshDeviceFiles={() => refreshDeviceFiles(false)}
+            onScanAllDeviceCovers={handleScanAllDeviceCovers}
+            onLoadAllDeviceAnimations={handleLoadAllDeviceAnimations}
+            onSyncAllDeviceToLibrary={handleSyncAllDeviceToLibrary}
+            onArchiveSingleDeviceFile={handleArchiveSingleDeviceFile}
+            onLoadSingleDeviceAnim={handleLoadSingleDeviceAnim}
+            onOpenDeviceFileInStudio={handleOpenDeviceFileInStudio}
+            onOptimizeDeviceFile={handleOptimizeDeviceFile}
+            onDownloadDeviceFileRaw={handleDownloadDeviceFileRaw}
+            onExportDeviceFileGif={handleExportDeviceFileGif}
+            onDeleteDeviceFile={handleDeleteDeviceFile}
+            onImportLocalFiles={handleImportLocalFiles}
+            onSelectLibraryItem={handleSelectLibraryItem}
+            onRenameLibraryItem={handleRenameLibraryItem}
+            onDeleteLibraryItem={handleDeleteLibraryItem}
+            onExportLibraryItem={handleExportLibraryItem}
+            onExportAllLibrary={handleExportAllLibrary}
+          />
+        )}
+      </main>
+
+      {/* Shared Hidden File Input */}
+      <input
+        ref={hiddenFileInputRef}
+        type="file"
+        multiple
+        accept="image/gif,image/png,image/jpeg,image/webp,image/bmp,video/mp4,video/webm,.crs,.anim,.bin,.mxa,.mxal"
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void handleImportLocalFiles(e.target.files);
+            e.target.value = "";
+          }
+        }}
+      />
+
+      {/* Global Drag & Drop Overlay */}
+      {isDragOver && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-black/20 backdrop-blur-md">
+          <div className="flex flex-col items-center rounded-3xl border border-black/10 bg-white/90 px-14 py-10 shadow-2xl dark:border-white/15 dark:bg-neutral-900/90">
+            <FileUp className="h-10 w-10 text-blue-600 dark:text-blue-400" strokeWidth={1.75} />
+            <p className="mt-3 text-sm font-semibold text-neutral-900 dark:text-white">
+              松开即可载入创作台
+            </p>
+            <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+              GIF · MP4 / WebM · PNG / JPG · .CRS · .MXA / .MXAL
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Flash File Real-Time Before/After Optimizer Modal */}
+      <FlashOptimizerModal
+        theme={theme}
+        target={optimizerTarget}
+        measuredSpeedBps={measuredSpeedBps}
+        isBusy={isTransferring}
+        onClose={() => setOptimizerTarget(null)}
+        onConfirmReplace={handleConfirmReplaceOptimized}
+      />
+
+      {/* Official WebGL2 Liquid Glass Toaster */}
+      <GlassToaster
+        gather={false}
+        title="通知"
+        labels={{ less: "收起", clear: "清空" }}
+      />
+    </div>
+  );
+}
+
+export default App;

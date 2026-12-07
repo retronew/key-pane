@@ -1,0 +1,798 @@
+import {
+  Archive,
+  BookmarkCheck,
+  BookmarkPlus,
+  Download,
+  Eye,
+  FileUp,
+  Film,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Pencil,
+  Play,
+  PlugZap,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+} from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassTabs,
+} from "@/components/liquid-glass";
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from "@/components/liquid-glass/glass-dialog";
+import { GlassInput } from "@/components/liquid-glass/glass-input";
+import { AppTooltip } from "@/components/ui/AppTooltip";
+import { formatBytes } from "@/lib/format";
+import { makeDevicePreviewKey } from "@/lib/libraryDb";
+import type { DecodedFrame, DeviceFileEntry, LibraryItem } from "@/types/screen";
+
+export interface DevicePreviewRecord {
+  key: string;
+  width: number;
+  height: number;
+  totalFrames: number;
+  isFullAnim: boolean;
+  thumbnail: string;
+  frames: DecodedFrame[];
+  rawBytes: Uint8Array;
+  contentHash?: string;
+}
+
+function AnimatedCardCanvas({ frames }: { frames: DecodedFrame[] }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    if (frames.length === 0) return;
+    let idx = 0;
+    let timer = 0;
+    let disposed = false;
+
+    const tick = () => {
+      if (disposed) return;
+      const canvas = canvasRef.current;
+      const frame = frames[idx];
+      if (canvas && frame) {
+        if (canvas.width !== frame.imageData.width || canvas.height !== frame.imageData.height) {
+          canvas.width = frame.imageData.width;
+          canvas.height = frame.imageData.height;
+        }
+        canvas.getContext("2d", { willReadFrequently: true })?.putImageData(frame.imageData, 0, 0);
+      }
+      if (frames.length > 1) {
+        const delay = Math.max(25, frame?.delay || 100);
+        idx = (idx + 1) % frames.length;
+        timer = window.setTimeout(tick, delay);
+      }
+    };
+
+    tick();
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+    };
+  }, [frames]);
+
+  return <canvas ref={canvasRef} className="pixelated h-full w-full object-contain" />;
+}
+
+interface VaultViewProps {
+  connected: boolean;
+  isBusy: boolean;
+  deviceFiles: DeviceFileEntry[];
+  devicePreviews: Record<string, DevicePreviewRecord>;
+  loadingFiles: boolean;
+  batchStatus: string | null;
+  libraryItems: LibraryItem[];
+  onConnect: () => Promise<void>;
+  onRefreshDeviceFiles: () => Promise<void>;
+  onScanAllDeviceCovers: () => Promise<void>;
+  onLoadAllDeviceAnimations: () => Promise<void>;
+  onSyncAllDeviceToLibrary: () => Promise<void>;
+  onArchiveSingleDeviceFile: (file: DeviceFileEntry) => Promise<void>;
+  onLoadSingleDeviceAnim: (file: DeviceFileEntry) => Promise<void>;
+  onOpenDeviceFileInStudio: (file: DeviceFileEntry) => Promise<void>;
+  onOptimizeDeviceFile: (file: DeviceFileEntry) => Promise<void>;
+  onDownloadDeviceFileRaw: (file: DeviceFileEntry) => Promise<void>;
+  onExportDeviceFileGif: (file: DeviceFileEntry) => Promise<void>;
+  onDeleteDeviceFile: (file: DeviceFileEntry) => Promise<void>;
+  onImportLocalFiles: (files: FileList | File[]) => Promise<void>;
+  onSelectLibraryItem: (item: LibraryItem) => Promise<void>;
+  onRenameLibraryItem: (id: string, newName: string) => Promise<void>;
+  onDeleteLibraryItem: (id: string) => Promise<void>;
+  onExportLibraryItem: (item: LibraryItem) => void;
+  onExportAllLibrary: () => void;
+}
+
+export function VaultView({
+  connected,
+  isBusy,
+  deviceFiles,
+  devicePreviews,
+  loadingFiles,
+  batchStatus,
+  libraryItems,
+  onConnect,
+  onRefreshDeviceFiles,
+  onScanAllDeviceCovers,
+  onLoadAllDeviceAnimations,
+  onSyncAllDeviceToLibrary,
+  onArchiveSingleDeviceFile,
+  onLoadSingleDeviceAnim,
+  onOpenDeviceFileInStudio,
+  onOptimizeDeviceFile,
+  onDownloadDeviceFileRaw,
+  onExportDeviceFileGif,
+  onDeleteDeviceFile,
+  onImportLocalFiles,
+  onSelectLibraryItem,
+  onRenameLibraryItem,
+  onDeleteLibraryItem,
+  onExportLibraryItem,
+  onExportAllLibrary,
+}: VaultViewProps) {
+  const [tab, setTab] = useState<"device" | "library">(connected ? "device" : "library");
+  const [search, setSearch] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState("");
+  const [pendingDeleteDevice, setPendingDeleteDevice] = useState<DeviceFileEntry | null>(null);
+  const [pendingDeleteLocal, setPendingDeleteLocal] = useState<LibraryItem | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const totalDeviceBytes = useMemo(
+    () => deviceFiles.reduce((sum, f) => sum + f.size, 0),
+    [deviceFiles],
+  );
+  const animDeviceFiles = useMemo(
+    () => deviceFiles.filter((f) => !f.isSystem),
+    [deviceFiles],
+  );
+  const systemDeviceFiles = useMemo(
+    () => deviceFiles.filter((f) => f.isSystem),
+    [deviceFiles],
+  );
+  const libraryHashSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of libraryItems) {
+      if (item.contentHash) set.add(item.contentHash);
+    }
+    return set;
+  }, [libraryItems]);
+  const largestDeviceFile = useMemo(() => {
+    if (animDeviceFiles.length === 0) return null;
+    return animDeviceFiles.reduce((max, f) => (f.size > max.size ? f : max), animDeviceFiles[0]);
+  }, [animDeviceFiles]);
+
+  const filteredLibrary = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const list = q
+      ? libraryItems.filter((i) => i.name.toLowerCase().includes(q))
+      : [...libraryItems];
+    return list.sort((a, b) => b.timestamp - a.timestamp);
+  }, [libraryItems, search]);
+
+  const commitRename = async (id: string) => {
+    const trimmed = editingName.trim();
+    setEditingId(null);
+    if (trimmed) await onRenameLibraryItem(id, trimmed);
+  };
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#f8f8fa] dark:bg-[#0c0d10]">
+      {/* Compact 52px inline bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-black/[0.06] bg-white px-5 py-2.5 dark:border-white/[0.07] dark:bg-[#111216]">
+        <GlassTabs
+          aria-label="资源分类"
+          size="sm"
+          value={tab}
+          onValueChange={setTab}
+          options={[
+            {
+              value: "device",
+              label: connected ? `键盘闪存 · ${deviceFiles.length}` : "键盘闪存",
+              icon: <HardDrive className="h-3 w-3" />,
+            },
+            {
+              value: "library",
+              label: `本地收藏库 · ${libraryItems.length}`,
+              icon: <FolderOpen className="h-3 w-3" />,
+            },
+          ]}
+        />
+
+        {tab === "device" ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {batchStatus && (
+              <span className="text-xs font-normal text-blue-600 tabular-nums dark:text-blue-400">
+                {batchStatus}
+              </span>
+            )}
+            {connected && !batchStatus && (
+              <span className="font-mono text-[11px] font-normal text-neutral-500 tabular-nums dark:text-neutral-400">
+                已用 {formatBytes(totalDeviceBytes)}
+              </span>
+            )}
+            {connected && animDeviceFiles.length > 0 && (
+              <>
+                {largestDeviceFile && (
+                  <AppTooltip
+                    content={`智能分析并瘦身最大文件 ${largestDeviceFile.name}（${formatBytes(largestDeviceFile.size)}），支持前后实时对比与原名替换`}
+                    side="bottom"
+                  >
+                    <GlassButton
+                      material="tinted"
+                      size="sm"
+                      disabled={isBusy || loadingFiles}
+                      onClick={() => void onOptimizeDeviceFile(largestDeviceFile)}
+                      icon={<Sparkles />}
+                      iconPosition="start"
+                      className="bg-emerald-600 text-white"
+                    >
+                      一键优化大文件
+                    </GlassButton>
+                  </AppTooltip>
+                )}
+
+                <AppTooltip content="仅读取每个文件的第 1 帧作为缩略图封面，速度极快" side="bottom">
+                  <GlassButton
+                    material="tinted"
+                    size="sm"
+                    disabled={isBusy || loadingFiles}
+                    onClick={onScanAllDeviceCovers}
+                    icon={<ImageIcon />}
+                    iconPosition="start"
+                    className="bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                  >
+                    极速扫封面
+                  </GlassButton>
+                </AppTooltip>
+
+                <AppTooltip
+                  content="将键盘闪存全部动画转存到本地收藏库，自动按 SHA-256 内容哈希去重"
+                  side="bottom"
+                >
+                  <GlassButton
+                    material="tinted"
+                    size="sm"
+                    disabled={isBusy || loadingFiles}
+                    onClick={onSyncAllDeviceToLibrary}
+                    icon={<BookmarkPlus />}
+                    iconPosition="start"
+                    className="bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                  >
+                    转存本地库
+                  </GlassButton>
+                </AppTooltip>
+
+                <AppTooltip content="读取全部闪存动画帧实时播放，同时自动去重转存到本地收藏库" side="bottom">
+                  <GlassButton
+                    material="tinted"
+                    size="sm"
+                    disabled={isBusy || loadingFiles}
+                    onClick={onLoadAllDeviceAnimations}
+                    icon={<Play />}
+                    iconPosition="start"
+                    className="bg-blue-600 text-white"
+                  >
+                    加载全部动图
+                  </GlassButton>
+                </AppTooltip>
+              </>
+            )}
+            {connected && (
+              <AppTooltip content="刷新键盘闪存文件列表" side="bottom">
+                <GlassButton
+                  material="tinted"
+                  size="sm"
+                  disabled={isBusy || loadingFiles}
+                  onClick={onRefreshDeviceFiles}
+                  icon={<RefreshCw className={loadingFiles ? "animate-spin" : ""} />}
+                  aria-label="刷新闪存"
+                  className="w-8 !px-0 bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                />
+              </AppTooltip>
+            )}
+          </div>
+        ) : (
+          <div className="flex items-center gap-2">
+            <GlassInput
+              size="sm"
+              value={search}
+              onValueChange={setSearch}
+              start={<Search />}
+              clearLabel="清空"
+              placeholder="搜索素材..."
+              className="w-48"
+            />
+            <GlassButton
+              material="tinted"
+              size="sm"
+              disabled={isBusy}
+              onClick={() => fileInputRef.current?.click()}
+              icon={<FileUp />}
+              iconPosition="start"
+              className="bg-blue-600 text-white"
+            >
+              导入
+            </GlassButton>
+            {libraryItems.length > 0 && (
+              <AppTooltip content="将全部本地收藏打包导出为兼容官方工坊的 .mxal 文件" side="bottom">
+                <GlassButton
+                  material="tinted"
+                  size="sm"
+                  onClick={onExportAllLibrary}
+                  icon={<Archive />}
+                  iconPosition="start"
+                  className="bg-neutral-100 text-neutral-800 dark:bg-neutral-800 dark:text-neutral-100"
+                >
+                  导出全库
+                </GlassButton>
+              </AppTooltip>
+            )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              accept="image/gif,image/png,image/jpeg,image/webp,image/bmp,video/mp4,video/webm,.crs,.anim,.bin,.mxa,.mxal"
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void onImportLocalFiles(e.target.files);
+                  e.target.value = "";
+                }
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Content */}
+      <div className="apple-scroll flex-1 overflow-y-auto px-5 py-4">
+        {tab === "device" ? (
+          !connected ? (
+            <div className="flex h-full flex-col items-center justify-center py-16 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-black/[0.045] text-neutral-600 dark:bg-white/[0.07] dark:text-neutral-300">
+                <HardDrive className="h-5 w-5" strokeWidth={1.6} />
+              </div>
+              <h3 className="mt-4 text-sm font-medium text-neutral-900 dark:text-white">
+                尚未连接键盘
+              </h3>
+              <p className="mt-1 max-w-xs text-xs font-normal text-neutral-500 dark:text-neutral-400">
+                连接键盘后可一键扫描封面、实时预览动图，并对过大文件进行算法瘦身与原名替换写入。
+              </p>
+              <div className="mt-5">
+                <GlassButton
+                  material="tinted"
+                  size="md"
+                  onClick={onConnect}
+                  icon={<PlugZap />}
+                  iconPosition="start"
+                  className="bg-neutral-900 text-white dark:bg-white dark:text-neutral-950"
+                >
+                  连接键盘
+                </GlassButton>
+              </div>
+            </div>
+          ) : deviceFiles.length === 0 ? (
+            <div className="flex h-full flex-col items-center justify-center py-16 text-xs font-normal text-neutral-500 dark:text-neutral-400">
+              <p>{loadingFiles ? "正在扫描闪存..." : "键盘闪存中暂无文件"}</p>
+            </div>
+          ) : (
+            <div className="space-y-5">
+              {/* Compact high-density Flash Gallery Grid (~140px cards so 128x128 art looks crisp & refined) */}
+              <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
+                {animDeviceFiles.map((file) => {
+                  const key = makeDevicePreviewKey(file.name, file.size);
+                  const preview = devicePreviews[key];
+                  const hasLiveAnim = Boolean(preview?.isFullAnim && preview.frames.length > 0);
+                  const hasCover = Boolean(preview?.thumbnail || preview?.frames.length);
+                  const isHeavy = file.size >= 512 * 1024;
+                  const isArchived = Boolean(
+                    preview?.contentHash && libraryHashSet.has(preview.contentHash),
+                  );
+
+                  return (
+                    <div
+                      key={`${file.index}-${file.name}`}
+                      onClick={() => {
+                        if (!isBusy) void onOpenDeviceFileInStudio(file);
+                      }}
+                      className="group cursor-pointer"
+                    >
+                      <div className="relative flex aspect-square w-full items-center justify-center overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+                        {hasLiveAnim ? (
+                          <AnimatedCardCanvas frames={preview.frames} />
+                        ) : hasCover && preview?.thumbnail ? (
+                          <img
+                            src={preview.thumbnail}
+                            alt={file.name}
+                            className="pixelated h-full w-full object-contain"
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center gap-1 px-2 text-center">
+                            <span className="font-mono text-[11px] font-medium text-white/55">
+                              {file.ext}
+                            </span>
+                            <span className="text-[10px] font-normal text-white/35">
+                              未扫描
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Compact corner badges */}
+                        {preview && (
+                          <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 font-mono text-[9px] font-normal text-white/95 backdrop-blur-md tabular-nums">
+                            {hasLiveAnim ? `${preview.totalFrames}F` : `${preview.totalFrames}F 封面`}
+                          </span>
+                        )}
+
+                        {isHeavy && (
+                          <AppTooltip content="体积较大，建议点击优化瘦身" side="top">
+                            <span className="absolute top-1.5 right-1.5 rounded-full bg-amber-500/85 px-1.5 py-0.5 text-[9px] font-medium text-white backdrop-blur-md">
+                              偏大
+                            </span>
+                          </AppTooltip>
+                        )}
+
+                        {/* Hover Toolbar with uniform circular icons & wrap safety for narrow screens */}
+                        <div
+                          className="absolute inset-x-1.5 bottom-1.5 flex flex-wrap items-center justify-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <AppTooltip content="智能优化瘦身 · 前后对比并替换写入" side="top">
+                            <button
+                              type="button"
+                              aria-label="智能优化瘦身"
+                              disabled={isBusy}
+                              onClick={() => void onOptimizeDeviceFile(file)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-emerald-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-emerald-500 disabled:opacity-40"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          {!hasLiveAnim && (
+                            <AppTooltip content="加载完整帧播放动图" side="top">
+                              <button
+                                type="button"
+                                aria-label="加载完整帧播放动图"
+                                disabled={isBusy}
+                                onClick={() => void onLoadSingleDeviceAnim(file)}
+                                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-blue-600/95 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-blue-500 disabled:opacity-40"
+                              >
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                              </button>
+                            </AppTooltip>
+                          )}
+
+                          <AppTooltip content="载入创作台编辑" side="top">
+                            <button
+                              type="button"
+                              aria-label="载入创作台编辑"
+                              disabled={isBusy}
+                              onClick={() => void onOpenDeviceFileInStudio(file)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                            >
+                              <Eye className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip
+                            content={
+                              isArchived
+                                ? "已转存本地收藏库（SHA-256 内容已存在，自动去重）"
+                                : "转存到本地收藏库（自动按 SHA-256 哈希去重）"
+                            }
+                            side="top"
+                          >
+                            <button
+                              type="button"
+                              aria-label="转存到本地收藏库"
+                              disabled={isBusy}
+                              onClick={() => void onArchiveSingleDeviceFile(file)}
+                              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-white backdrop-blur-md transition-transform hover:scale-105 disabled:opacity-40 ${
+                                isArchived
+                                  ? "bg-teal-600/95 hover:bg-teal-500"
+                                  : "bg-black/70 hover:bg-black/90"
+                              }`}
+                            >
+                              {isArchived ? (
+                                <BookmarkCheck className="h-3 w-3" />
+                              ) : (
+                                <BookmarkPlus className="h-3 w-3" />
+                              )}
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="转存标准 GIF" side="top">
+                            <button
+                              type="button"
+                              aria-label="转存标准 GIF"
+                              disabled={isBusy}
+                              onClick={() => void onExportDeviceFileGif(file)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                            >
+                              <Film className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="下载原始 .CRS" side="top">
+                            <button
+                              type="button"
+                              aria-label="下载原始 CRS"
+                              disabled={isBusy}
+                              onClick={() => void onDownloadDeviceFileRaw(file)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-white backdrop-blur-md transition-transform hover:scale-105 hover:bg-black/90 disabled:opacity-40"
+                            >
+                              <Download className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+
+                          <AppTooltip content="从键盘删除" side="top">
+                            <button
+                              type="button"
+                              aria-label="从键盘删除"
+                              disabled={isBusy}
+                              onClick={() => setPendingDeleteDevice(file)}
+                              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-black/70 text-red-300 backdrop-blur-md transition-transform hover:scale-105 hover:bg-red-600 hover:text-white disabled:opacity-40"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </AppTooltip>
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 px-0.5">
+                        <div className="flex items-center justify-between gap-1">
+                          <AppTooltip content={`${file.name}（槽位 #${file.index}）`} side="bottom">
+                            <span className="max-w-[96px] truncate font-mono text-[11px] font-medium text-neutral-900 dark:text-white">
+                              {file.name}
+                            </span>
+                          </AppTooltip>
+                          <span className="shrink-0 font-mono text-[10px] font-normal text-neutral-400 tabular-nums">
+                            {formatBytes(file.size)}
+                          </span>
+                        </div>
+                        <div className="text-[10px] font-normal text-neutral-400 tabular-nums">
+                          {preview ? `${preview.width}×${preview.height}` : `#${file.index}`}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Protected System Files */}
+              {systemDeviceFiles.length > 0 && (
+                <div className="border-t border-black/[0.06] pt-4 dark:border-white/[0.07]">
+                  <div className="mb-2 text-[11px] font-medium text-neutral-400">
+                    受保护的系统配置 ({systemDeviceFiles.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {systemDeviceFiles.map((file) => (
+                      <AppTooltip
+                        key={`${file.index}-${file.name}`}
+                        content="键盘辅助屏幕系统配置文件，禁止直接删除"
+                        side="top"
+                      >
+                        <div className="inline-flex items-center gap-2 rounded-full bg-black/[0.04] px-3 py-1 text-xs font-normal text-neutral-600 dark:bg-white/[0.06] dark:text-neutral-300">
+                          <ShieldAlert className="h-3.5 w-3.5 text-amber-500" />
+                          <span className="font-mono">{file.name}</span>
+                          <span className="font-mono text-[11px] text-neutral-400 tabular-nums">
+                            {formatBytes(file.size)}
+                          </span>
+                        </div>
+                      </AppTooltip>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )
+        ) : filteredLibrary.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center py-16 text-center text-xs font-normal text-neutral-500 dark:text-neutral-400">
+            <FolderOpen className="mb-2 h-6 w-6 opacity-45" />
+            <p>{libraryItems.length === 0 ? "本地收藏库为空" : "未找到匹配素材"}</p>
+            <p className="mt-1 text-[11px] opacity-75">
+              拖入 GIF · MP4 / WebM · PNG / JPG · .CRS · .MXA 即可导入
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8">
+            {filteredLibrary.map((item) => (
+              <div
+                key={item.id}
+                onClick={() => {
+                  if (editingId !== item.id) void onSelectLibraryItem(item);
+                }}
+                className="group cursor-pointer"
+              >
+                <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-950 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+                  {item.thumbnail ? (
+                    <img
+                      src={item.thumbnail}
+                      alt={item.name}
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center font-mono text-xs text-white/50">
+                      RAW
+                    </div>
+                  )}
+                  {item.isPreset && (
+                    <span className="absolute top-1.5 left-1.5 rounded-full bg-black/65 px-1.5 py-0.5 text-[9px] font-normal text-white backdrop-blur-md">
+                      已调参
+                    </span>
+                  )}
+                  <div
+                    className="absolute top-1.5 right-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <GlassButtonGroup
+                      size="sm"
+                      aria-label="素材操作"
+                      className="bg-black/70 text-white"
+                    >
+                      <AppTooltip content="重命名" side="top">
+                        <GlassButtonGroupItem
+                          aria-label="重命名"
+                          onClick={() => {
+                            setEditingId(item.id);
+                            setEditingName(item.name);
+                          }}
+                        >
+                          <Pencil />
+                        </GlassButtonGroupItem>
+                      </AppTooltip>
+                      <AppTooltip content="导出 .mxa" side="top">
+                        <GlassButtonGroupItem
+                          aria-label="导出 MXA"
+                          onClick={() => onExportLibraryItem(item)}
+                        >
+                          <Download />
+                        </GlassButtonGroupItem>
+                      </AppTooltip>
+                      <AppTooltip content="删除" side="top">
+                        <GlassButtonGroupItem
+                          aria-label="删除"
+                          onClick={() => setPendingDeleteLocal(item)}
+                        >
+                          <Trash2 className="text-red-400" />
+                        </GlassButtonGroupItem>
+                      </AppTooltip>
+                    </GlassButtonGroup>
+                  </div>
+                </div>
+
+                <div className="mt-1.5 px-0.5">
+                  {editingId === item.id ? (
+                    <input
+                      autoFocus
+                      value={editingName}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setEditingName(e.target.value)}
+                      onBlur={() => void commitRename(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") void commitRename(item.id);
+                        if (e.key === "Escape") setEditingId(null);
+                      }}
+                      className="w-full rounded-md border border-blue-500 bg-white px-1.5 py-0.5 text-xs font-normal text-neutral-900 outline-none dark:bg-neutral-950 dark:text-white"
+                    />
+                  ) : (
+                    <AppTooltip content={item.name} side="bottom">
+                      <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                        {item.name}
+                      </div>
+                    </AppTooltip>
+                  )}
+                  <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
+                    <span>
+                      {item.originalW}×{item.originalH}
+                      {item.frameCount && item.frameCount > 1 ? ` · ${item.frameCount}F` : ""}
+                    </span>
+                    <span>{formatBytes(item.size)}</span>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Delete Device File Confirm */}
+      <GlassDialog
+        alert
+        open={pendingDeleteDevice !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteDevice(null);
+        }}
+      >
+        <GlassDialogContent tint={0.9} className="w-[min(23rem,calc(100vw-2rem))] p-5">
+          <GlassDialogTitle className="text-sm font-medium text-neutral-950 dark:text-white">
+            删除键盘闪存文件？
+          </GlassDialogTitle>
+          <GlassDialogDescription className="mt-1.5 text-xs font-normal leading-relaxed text-neutral-600 dark:text-neutral-300">
+            {pendingDeleteDevice && animDeviceFiles.length <= 1 ? (
+              <span className="text-amber-600 dark:text-amber-400">
+                {pendingDeleteDevice.name} 是键盘最后一个动画文件，删除后屏幕可能黑屏。
+              </span>
+            ) : (
+              <>
+                即将永久移除{" "}
+                <span className="font-mono font-medium">{pendingDeleteDevice?.name}</span>（
+                {formatBytes(pendingDeleteDevice?.size ?? 0)}）。
+              </>
+            )}
+          </GlassDialogDescription>
+          <GlassDialogFooter className="mt-5">
+            <GlassDialogClose variant="quiet" className="!h-9 !text-xs !font-normal">
+              取消
+            </GlassDialogClose>
+            <GlassDialogClose
+              value="confirm"
+              variant="destructive"
+              className="!h-9 !text-xs !font-medium"
+              onClick={() => {
+                if (pendingDeleteDevice) {
+                  void onDeleteDeviceFile(pendingDeleteDevice);
+                  setPendingDeleteDevice(null);
+                }
+              }}
+            >
+              确认删除
+            </GlassDialogClose>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
+
+      {/* Delete Local Item Confirm */}
+      <GlassDialog
+        alert
+        open={pendingDeleteLocal !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteLocal(null);
+        }}
+      >
+        <GlassDialogContent tint={0.9} className="w-[min(23rem,calc(100vw-2rem))] p-5">
+          <GlassDialogTitle className="text-sm font-medium text-neutral-950 dark:text-white">
+            移除本地收藏？
+          </GlassDialogTitle>
+          <GlassDialogDescription className="mt-1.5 text-xs font-normal leading-relaxed text-neutral-600 dark:text-neutral-300">
+            确定要彻底删除「{pendingDeleteLocal?.name}」吗？
+          </GlassDialogDescription>
+          <GlassDialogFooter className="mt-5">
+            <GlassDialogClose variant="quiet" className="!h-9 !text-xs !font-normal">
+              取消
+            </GlassDialogClose>
+            <GlassDialogClose
+              value="confirm"
+              variant="destructive"
+              className="!h-9 !text-xs !font-medium"
+              onClick={() => {
+                if (pendingDeleteLocal) {
+                  void onDeleteLibraryItem(pendingDeleteLocal.id);
+                  setPendingDeleteLocal(null);
+                }
+              }}
+            >
+              删除
+            </GlassDialogClose>
+          </GlassDialogFooter>
+        </GlassDialogContent>
+      </GlassDialog>
+    </section>
+  );
+}

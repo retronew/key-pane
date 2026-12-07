@@ -1,0 +1,560 @@
+import {
+  ArrowRight,
+  Download,
+  Pause,
+  Play,
+  Sparkles,
+} from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { GlassTabs } from "@/components/liquid-glass";
+import { RangeSlider } from "@/components/liquid-glass/controls/RangeSlider";
+import {
+  GlassDialog,
+  GlassDialogClose,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogFooter,
+  GlassDialogTitle,
+} from "@/components/liquid-glass/glass-dialog";
+import { AppTooltip } from "@/components/ui/AppTooltip";
+import { NumberField } from "@/components/ui/NumberField";
+import { triggerDownload } from "@/lib/amkCodec";
+import {
+  type FlashOptimizeOptions,
+  type FlashOptimizeResult,
+  maxFramesForTargetKB,
+  optimizeAmkFrames,
+} from "@/lib/flashOptimizer";
+import { formatBytes, formatEta } from "@/lib/format";
+import { optimizerWorker } from "@/lib/optimizerWorkerClient";
+import type { DecodedFrame, DeviceFileEntry, ScreenMagic } from "@/types/screen";
+import type { AppTheme } from "./FloatingHeader";
+
+function SyncCanvasPlayer({
+  frames,
+  playing,
+  width,
+  height,
+}: {
+  frames: DecodedFrame[];
+  playing: boolean;
+  width: number;
+  height: number;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [idx, setIdx] = useState(0);
+
+  const safeIdx = frames.length > 0 ? idx % frames.length : 0;
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const frame = frames[safeIdx];
+    if (!canvas || !frame) return;
+    if (canvas.width !== frame.imageData.width || canvas.height !== frame.imageData.height) {
+      canvas.width = frame.imageData.width;
+      canvas.height = frame.imageData.height;
+    }
+    canvas.getContext("2d", { willReadFrequently: true })?.putImageData(frame.imageData, 0, 0);
+  }, [frames, safeIdx]);
+
+  useEffect(() => {
+    if (!playing || frames.length <= 1) return;
+    const delay = Math.max(25, frames[safeIdx]?.delay || 100);
+    const t = window.setTimeout(() => {
+      setIdx((prev) => (prev + 1) % frames.length);
+    }, delay);
+    return () => clearTimeout(t);
+  }, [playing, frames, safeIdx]);
+
+  // Fit inside 156x156 stage keeping pixel sharpness
+  const scale = Math.min(148 / Math.max(1, width), 148 / Math.max(1, height));
+  const dw = Math.round(width * scale);
+  const dh = Math.round(height * scale);
+
+  return (
+    <div className="flex h-[160px] w-full items-center justify-center rounded-2xl bg-neutral-950 p-2 outline-1 -outline-offset-1 outline-black/10 dark:outline-white/10">
+      <canvas
+        ref={canvasRef}
+        className="pixelated block rounded-[3px]"
+        style={{ width: dw, height: dh }}
+      />
+    </div>
+  );
+}
+
+export interface FlashOptimizerTarget {
+  file: DeviceFileEntry;
+  width: number;
+  height: number;
+  magic: ScreenMagic;
+  frames: DecodedFrame[];
+}
+
+interface FlashOptimizerModalProps {
+  theme: AppTheme;
+  target: FlashOptimizerTarget | null;
+  measuredSpeedBps: number;
+  isBusy: boolean;
+  onClose: () => void;
+  onConfirmReplace: (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+  ) => Promise<void>;
+}
+
+function createDefaultOptions(total: number): FlashOptimizeOptions {
+  return {
+    similarityThreshold: 2.0,
+    targetFps: total > 24 ? 12 : total > 12 ? 15 : 0,
+    maxFrames: total > 20 ? Math.max(12, Math.round(total * 0.55)) : total,
+    autoLoopTrim: true,
+    trimStart: 0,
+    trimEnd: Math.max(0, total - 1),
+    speed: 1,
+    dither: false,
+  };
+}
+
+interface FlashOptimizerBodyProps {
+  theme: AppTheme;
+  target: FlashOptimizerTarget;
+  measuredSpeedBps: number;
+  isBusy: boolean;
+  onConfirmReplace: (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+  ) => Promise<void>;
+}
+
+function FlashOptimizerBody({
+  theme,
+  target,
+  measuredSpeedBps,
+  isBusy,
+  onConfirmReplace,
+}: FlashOptimizerBodyProps) {
+  const frameCount = target.frames.length;
+  const [playing, setPlaying] = useState(true);
+  const [options, setOptions] = useState<FlashOptimizeOptions>(() =>
+    createDefaultOptions(frameCount),
+  );
+  const [sessionReady, setSessionReady] = useState(false);
+  const [result, setResult] = useState<FlashOptimizeResult | null>(null);
+
+  // Upload target frames ONCE to the background Rust Wasm Worker when modal opens
+  useEffect(() => {
+    if (target.frames.length === 0) return;
+    const uploaded = optimizerWorker.uploadSession(
+      "modal",
+      target.frames.map((f) => f.imageData.data),
+      target.frames.map((f) => f.delay || 100),
+      target.width,
+      target.height,
+      target.magic,
+      true,
+    );
+    if (uploaded) {
+      queueMicrotask(() => setSessionReady(true));
+    }
+  }, [target]);
+
+  // Run every slider/preset/budget adjustment completely off-main-thread in Rust Wasm Worker!
+  useEffect(() => {
+    if (target.frames.length === 0) return;
+    if (!sessionReady && typeof Worker !== "undefined") return;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      if (typeof Worker === "undefined") {
+        try {
+          setResult(
+            optimizeAmkFrames(
+              target.frames,
+              target.width,
+              target.height,
+              target.magic,
+              target.file.size,
+              options,
+              measuredSpeedBps,
+            ),
+          );
+        } catch {
+          setResult(null);
+        }
+        return;
+      }
+
+      void optimizerWorker
+        .optimize("modal", {
+          trimStart: options.trimStart,
+          trimEnd: options.trimEnd,
+          speed: options.speed,
+          targetFps: options.targetFps,
+          deduplicateFrames: true,
+          similarityThreshold: options.similarityThreshold,
+          maxFrames: options.maxFrames,
+          autoLoopTrim: options.autoLoopTrim ?? true,
+          dither: options.dither,
+        })
+        .then((res) => {
+          if (cancelled || !res) return;
+          const binary = new Uint8Array(res.binary);
+          const previewFrames: DecodedFrame[] = res.keptIndices.map((idx, k) => ({
+            delay: res.delays[k],
+            imageData: target.frames[idx]?.imageData ?? target.frames[0].imageData,
+          }));
+          const totalMs = res.delays.reduce((sum, d) => sum + d, 0);
+          const durationSec = totalMs / 1000;
+          const effectiveFps = durationSec > 0 ? res.keptIndices.length / durationSec : 0;
+          const savedBytes = Math.max(0, target.file.size - binary.length);
+          const savedPercent =
+            target.file.size > 0
+              ? Math.max(0, Math.round((1 - binary.length / target.file.size) * 100))
+              : 0;
+
+          setResult({
+            binary,
+            frames: previewFrames,
+            originalBytes: target.file.size,
+            optimizedBytes: binary.length,
+            savedBytes,
+            savedPercent,
+            originalFrameCount: target.frames.length,
+            outputFrameCount: res.keptIndices.length,
+            mergedSimilarCount: res.mergedSimilarCount,
+            motionPrunedCount: res.motionPrunedCount,
+            loopTrimmedCount: res.loopTrimmedCount,
+            usedWasm: res.usedWasm,
+            durationSec,
+            effectiveFps,
+            estimatedUploadSec: Math.max(0.5, binary.length / Math.max(1000, measuredSpeedBps)),
+          });
+        });
+    }, 20);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [sessionReady, target, options, measuredSpeedBps]);
+
+  const activePreset =
+    options.similarityThreshold === 1.0 && options.targetFps === 15
+      ? "light"
+      : options.similarityThreshold === 2.5 && options.targetFps === 12
+        ? "balanced"
+        : options.similarityThreshold === 5.0 && options.targetFps === 8
+          ? "extreme"
+          : null;
+
+  const applyPreset = (preset: "light" | "balanced" | "extreme") => {
+    const total = target.frames.length;
+    if (preset === "light") {
+      setOptions((s) => ({
+        ...s,
+        similarityThreshold: 1.0,
+        targetFps: 15,
+        maxFrames: Math.max(8, Math.round(total * 0.75)),
+      }));
+    } else if (preset === "balanced") {
+      setOptions((s) => ({
+        ...s,
+        similarityThreshold: 2.5,
+        targetFps: 12,
+        maxFrames: Math.max(6, Math.round(total * 0.5)),
+      }));
+    } else {
+      setOptions((s) => ({
+        ...s,
+        similarityThreshold: 5.0,
+        targetFps: 8,
+        maxFrames: Math.max(4, Math.round(total * 0.3)),
+      }));
+    }
+  };
+
+  if (!result) return null;
+
+  return (
+    <>
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <GlassDialogTitle className="flex items-center gap-2 text-sm font-medium text-neutral-900 dark:text-white">
+            <Sparkles className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+            <span>闪存动画智能瘦身 · {target.file.name}</span>
+            {result.usedWasm && (
+              <AppTooltip content="Rust WebAssembly 4 阶段优化内核实时加速" side="top">
+                <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+                  WASM
+                </span>
+              </AppTooltip>
+            )}
+          </GlassDialogTitle>
+          <GlassDialogDescription className="mt-1 text-xs font-normal text-neutral-500 dark:text-neutral-400">
+            自动循环周期裁剪 + 抗噪分块感知合并 + 累积失真关键帧求解，实时对比后先删旧再原名写入。
+            {result.loopTrimmedCount > 0 && `（已无损裁掉重复循环 ${result.loopTrimmedCount} 帧）`}
+          </GlassDialogDescription>
+        </div>
+
+        <AppTooltip content={playing ? "暂停对比播放" : "继续对比播放"}>
+          <button
+            type="button"
+            onClick={() => setPlaying((p) => !p)}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-black/10 bg-white text-neutral-700 transition-colors hover:bg-neutral-100 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200"
+          >
+            {playing ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+          </button>
+        </AppTooltip>
+      </div>
+
+      {/* Side-by-Side Live Before / After Comparison */}
+      <div className="mt-4 grid grid-cols-[1fr_auto_1fr] items-center gap-3">
+        {/* Original */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] tabular-nums">
+            <span className="font-medium text-neutral-600 dark:text-neutral-300">
+              原文件
+            </span>
+            <span className="font-mono text-neutral-500 dark:text-neutral-400">
+              {formatBytes(result.originalBytes)} · {result.originalFrameCount}F
+            </span>
+          </div>
+          <SyncCanvasPlayer
+            frames={target.frames}
+            playing={playing}
+            width={target.width}
+            height={target.height}
+          />
+        </div>
+
+        {/* Savings Arrow */}
+        <div className="flex flex-col items-center gap-1 px-1 text-center">
+          <ArrowRight className="h-4 w-4 text-neutral-400" />
+          {result.savedPercent > 0 ? (
+            <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 tabular-nums dark:text-emerald-300">
+              -{result.savedPercent}%
+            </span>
+          ) : (
+            <span className="font-mono text-[10px] text-neutral-400">0%</span>
+          )}
+          {result.savedBytes > 0 && (
+            <span className="font-mono text-[10px] text-emerald-600 tabular-nums dark:text-emerald-400">
+              省 {formatBytes(result.savedBytes)}
+            </span>
+          )}
+        </div>
+
+        {/* Optimized */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] tabular-nums">
+            <span className="font-medium text-blue-600 dark:text-blue-400">
+              优化后实时预览
+            </span>
+            <span className="font-mono text-neutral-800 dark:text-neutral-100">
+              {formatBytes(result.optimizedBytes)} · {result.outputFrameCount}F · ~
+              {formatEta(result.estimatedUploadSec)}
+            </span>
+          </div>
+          <SyncCanvasPlayer
+            frames={result.frames}
+            playing={playing}
+            width={target.width}
+            height={target.height}
+          />
+        </div>
+      </div>
+
+      {/* Real-Time Algorithm Tuning Surface (Silver-mist so white sliders pop!) */}
+      <div className="mt-4 space-y-3 rounded-2xl bg-[#eceef2] p-3.5 dark:bg-[#1e2028]">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-neutral-600 dark:text-neutral-300">
+            一键瘦身 / 目标体积
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <GlassTabs
+              aria-label="优化档位"
+              size="sm"
+              value={activePreset}
+              onValueChange={applyPreset}
+              options={[
+                { value: "light", label: "轻度" },
+                { value: "balanced", label: "均衡" },
+                { value: "extreme", label: "极限" },
+              ]}
+            />
+            <GlassTabs
+              aria-label="目标体积上限"
+              size="sm"
+              value={
+                options.maxFrames === maxFramesForTargetKB(256, target.width, target.height)
+                  ? "256"
+                  : options.maxFrames === maxFramesForTargetKB(128, target.width, target.height)
+                    ? "128"
+                    : null
+              }
+              onValueChange={(v) => {
+                const kb = Number(v);
+                setOptions((s) => ({
+                  ...s,
+                  maxFrames: maxFramesForTargetKB(kb, target.width, target.height),
+                }));
+              }}
+              options={[
+                { value: "256", label: "≤256K" },
+                { value: "128", label: "≤128K" },
+              ]}
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-x-5 gap-y-2.5 sm:grid-cols-2">
+          <RangeSlider
+            theme={theme}
+            size="sm"
+            label={`感知相似合并阈值 (${options.similarityThreshold.toFixed(1)}% · 合并 ${result.mergedSimilarCount} 帧)`}
+            min={0}
+            max={10}
+            step={0.5}
+            value={options.similarityThreshold}
+            onChange={(v) =>
+              setOptions((s) => ({ ...s, similarityThreshold: Number(v.toFixed(1)) }))
+            }
+            showValue={false}
+            color="#10b981"
+          />
+
+          <RangeSlider
+            theme={theme}
+            size="sm"
+            label={`运动关键帧上限 (${options.maxFrames} 帧 · 精简 ${result.motionPrunedCount} 帧)`}
+            min={Math.min(2, frameCount)}
+            max={Math.max(2, frameCount)}
+            step={1}
+            value={Math.min(frameCount, options.maxFrames)}
+            onChange={(v) => setOptions((s) => ({ ...s, maxFrames: Math.round(v) }))}
+            showValue={false}
+            color="#2563eb"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-end justify-between gap-3 pt-1">
+          <div className="space-y-1">
+            <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              帧率上限 ({result.effectiveFps.toFixed(1)} FPS)
+            </span>
+            <GlassTabs
+              aria-label="目标帧率"
+              size="sm"
+              value={String(options.targetFps)}
+              onValueChange={(v) => setOptions((s) => ({ ...s, targetFps: Number(v) }))}
+              options={[
+                { value: "0", label: "原速" },
+                { value: "15", label: "15" },
+                { value: "12", label: "12" },
+                { value: "10", label: "10" },
+                { value: "8", label: "8" },
+                { value: "6", label: "6" },
+              ]}
+            />
+          </div>
+
+          {frameCount > 2 && (
+            <div className="flex items-end gap-2">
+              <NumberField
+                label="起始帧"
+                min={1}
+                max={Math.max(1, options.trimEnd)}
+                value={options.trimStart + 1}
+                onChange={(v) =>
+                  setOptions((s) => ({ ...s, trimStart: Math.max(0, v - 1) }))
+                }
+                className="w-24"
+              />
+              <NumberField
+                label="结束帧"
+                min={Math.min(frameCount, options.trimStart + 2)}
+                max={frameCount}
+                value={options.trimEnd + 1}
+                onChange={(v) =>
+                  setOptions((s) => ({ ...s, trimEnd: Math.min(frameCount - 1, v - 1) }))
+                }
+                className="w-24"
+              />
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Footer Actions */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-2">
+        <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
+          <button
+            type="button"
+            onClick={() => {
+              triggerDownload(result.binary, target.file.name);
+            }}
+            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/10 bg-neutral-100 px-3.5 text-xs font-normal text-neutral-700 transition-colors hover:bg-neutral-200 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>先导出 .CRS</span>
+          </button>
+        </AppTooltip>
+
+        <GlassDialogFooter className="!mx-0 !mt-0 flex-1 justify-end sm:max-w-[300px]">
+          <GlassDialogClose variant="quiet" className="!h-9 !text-xs !font-normal">
+            取消
+          </GlassDialogClose>
+          <GlassDialogClose
+            variant="solid"
+            disabled={isBusy}
+            onClick={() => {
+              void onConfirmReplace(target.file, result.binary, result.frames);
+            }}
+            className="!h-9 !bg-blue-600 !text-xs !font-medium !text-white hover:!bg-blue-500"
+          >
+            替换写入键盘 ({formatBytes(result.optimizedBytes)})
+          </GlassDialogClose>
+        </GlassDialogFooter>
+      </div>
+    </>
+  );
+}
+
+export function FlashOptimizerModal({
+  theme,
+  target,
+  measuredSpeedBps,
+  isBusy,
+  onClose,
+  onConfirmReplace,
+}: FlashOptimizerModalProps) {
+  const targetKey = target ? `${target.file.name}_${target.file.size}_${target.frames.length}` : "";
+
+  return (
+    <GlassDialog
+      open={target !== null}
+      onOpenChange={(open) => {
+        if (!open && !isBusy) onClose();
+      }}
+    >
+      <GlassDialogContent
+        tint={0.96}
+        className="w-[min(44rem,calc(100vw-2rem))] p-5"
+      >
+        {target && (
+          <FlashOptimizerBody
+            key={targetKey}
+            theme={theme}
+            target={target}
+            measuredSpeedBps={measuredSpeedBps}
+            isBusy={isBusy}
+            onConfirmReplace={onConfirmReplace}
+          />
+        )}
+      </GlassDialogContent>
+    </GlassDialog>
+  );
+}

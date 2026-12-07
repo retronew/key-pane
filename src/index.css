@@ -1,0 +1,83 @@
+@import "@ui-sdk/core/layer.css";
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* coss ui–inspired Tailwind v4 typography tokens */
+@theme inline {
+  --font-sans:
+    "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Segoe UI", sans-serif;
+  --font-heading:
+    "Inter", "Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Segoe UI", sans-serif;
+  --font-mono:
+    "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    font-weight: 400;
+    font-optical-sizing: auto;
+    font-synthesis-weight: none;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+}
+
+/* Soften heavy default weights inside WebGL Liquid Glass controls for crisp CJK legibility */
+[data-glass-host] {
+  font-weight: 400 !important;
+  letter-spacing: -0.005em;
+}
+
+[data-glass-host] [aria-selected="true"],
+[data-glass-host] [data-selected] {
+  font-weight: 500 !important;
+}
+
+@layer components {
+  [data-slot][hidden]:not([hidden="until-found"]) {
+    display: none !important;
+  }
+}
+
+/* Pixel-accurate rendering for hardware screen preview */
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Clean Apple scrollbar */
+.apple-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.28) transparent;
+  overscroll-behavior: contain;
+}
+
+.apple-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.apple-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.apple-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.25);
+  border-radius: 9999px;
+}
