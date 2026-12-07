@@ -1,5 +1,6 @@
 import {
   ArrowRight,
+  BookmarkPlus,
   Download,
   Pause,
   Play,
@@ -160,6 +161,12 @@ interface FlashOptimizerModalProps {
   isBusy: boolean;
   remainingFlashBytes: number | null;
   onClose: () => void;
+  onSaveOptimizedOnly: (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
+  ) => Promise<void>;
   onConfirmReplace: (
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
@@ -201,6 +208,12 @@ interface FlashOptimizerBodyProps {
   measuredSpeedBps: number;
   isBusy: boolean;
   remainingFlashBytes: number | null;
+  onSaveOptimizedOnly: (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
+  ) => Promise<void>;
   onConfirmReplace: (
     file: DeviceFileEntry,
     optimizedBinary: Uint8Array,
@@ -214,6 +227,7 @@ function FlashOptimizerBody({
   measuredSpeedBps,
   isBusy,
   remainingFlashBytes,
+  onSaveOptimizedOnly,
   onConfirmReplace,
 }: Omit<FlashOptimizerBodyProps, "theme">) {
   const frameCount = target.frames.length;
@@ -686,19 +700,56 @@ function FlashOptimizerBody({
         </div>
       )}
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
-        <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
-          <button
-            type="button"
-            disabled={!result}
-            onClick={() => {
-              if (result) triggerDownload(result.binary, target.file.name);
-            }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-black/10 bg-neutral-100 px-3.5 text-xs font-normal text-neutral-700 transition-colors hover:bg-neutral-200 disabled:opacity-50 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>先导出 .CRS</span>
-          </button>
-        </AppTooltip>
+        <div className="flex flex-wrap items-center gap-2">
+          <AppTooltip content="先在本地保存优化后的 .CRS 文件备份">
+            <button
+              type="button"
+              disabled={!result}
+              onClick={() => {
+                if (result) triggerDownload(result.binary, target.file.name);
+              }}
+              className="inline-flex h-9 cursor-pointer items-center gap-1.5 rounded-full border border-black/10 bg-neutral-100 px-3.5 text-xs font-normal text-neutral-700 transition-colors hover:bg-neutral-200 disabled:opacity-50 dark:border-white/12 dark:bg-neutral-800 dark:text-neutral-200 dark:hover:bg-neutral-700"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>导出 .CRS</span>
+            </button>
+          </AppTooltip>
+
+          <AppTooltip content="仅保存此优化版本到本地收藏库（自动归入原图分组并标记参数），不写入键盘">
+            <GlassDialogClose
+              variant="quiet"
+              disabled={!result}
+              onClick={() => {
+                if (!result) return;
+                const presetLabel = loopHint
+                  ? "无缝短循环"
+                  : activePreset === "vfr"
+                    ? "丝滑 VFR"
+                    : activePreset === "light"
+                      ? "轻度"
+                      : activePreset === "balanced"
+                        ? "均衡"
+                        : activePreset === "extreme"
+                          ? "极限"
+                          : "自定义优化";
+                const meta: LibraryOptimizeMeta = {
+                  presetLabel,
+                  similarityThreshold: options.similarityThreshold,
+                  targetFps: options.targetFps,
+                  maxFrames: result.outputFrameCount,
+                  trimStart: options.trimStart > 0 ? options.trimStart : undefined,
+                  trimEnd: options.trimEnd < frameCount - 1 ? options.trimEnd : undefined,
+                  savedPercent: result.savedPercent,
+                };
+                void onSaveOptimizedOnly(target.file, result.binary, result.frames, meta);
+              }}
+              className="!h-9 !w-auto !gap-1.5 !bg-emerald-600/12 !px-3.5 !text-xs !font-medium !text-emerald-700 hover:!bg-emerald-600/20 dark:!bg-emerald-500/20 dark:!text-emerald-300 dark:hover:!bg-emerald-500/30"
+            >
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              <span>仅存本地库</span>
+            </GlassDialogClose>
+          </AppTooltip>
+        </div>
 
         <div className="flex items-center gap-2">
           <GlassDialogClose
@@ -758,6 +809,7 @@ export function FlashOptimizerModal({
   isBusy,
   remainingFlashBytes,
   onClose,
+  onSaveOptimizedOnly,
   onConfirmReplace,
 }: FlashOptimizerModalProps) {
   // Keep the last non-null target mounted while the dialog plays its smooth close animation
@@ -788,6 +840,7 @@ export function FlashOptimizerModal({
             measuredSpeedBps={measuredSpeedBps}
             isBusy={isBusy}
             remainingFlashBytes={remainingFlashBytes}
+            onSaveOptimizedOnly={onSaveOptimizedOnly}
             onConfirmReplace={onConfirmReplace}
           />
         )}

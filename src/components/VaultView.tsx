@@ -64,7 +64,6 @@ export interface DevicePreviewRecord {
 }
 
 const STORAGE_VAULT_AUTOPLAY = "keypane:vault-autoplay";
-const STORAGE_VAULT_TAB = "keypane:vault-tab";
 const STORAGE_VAULT_LIBRARY_VIEW = "keypane:vault-library-view";
 const FLASH_CAPACITY_PRESETS_MB = [4, 8, 15, 16, 32] as const;
 const TOOLBAR_INPUT_OPTICS = {
@@ -167,16 +166,6 @@ function buildLibraryGroups(items: LibraryItem[]): LibraryFolderGroup[] {
   }
 
   return groups.sort((a, b) => b.latestTimestamp - a.latestTimestamp);
-}
-
-function loadVaultTabPref(connected: boolean): "device" | "library" {
-  try {
-    const raw = localStorage.getItem(STORAGE_VAULT_TAB);
-    if (raw === "device" || raw === "library") return raw;
-  } catch {
-    // Ignore storage errors
-  }
-  return connected ? "device" : "library";
 }
 
 function loadVaultAutoPlayPref(): boolean {
@@ -637,6 +626,8 @@ function FlashCapacityPopover({
 
 interface VaultViewProps {
   connected: boolean;
+  activeTab: "device" | "library";
+  onChangeTab: (tab: "device" | "library") => void;
   deviceName: string;
   isBusy: boolean;
   deviceFiles: DeviceFileEntry[];
@@ -672,6 +663,8 @@ interface VaultViewProps {
 
 export function VaultView({
   connected,
+  activeTab: tab,
+  onChangeTab: handleChangeTab,
   deviceName,
   isBusy,
   deviceFiles,
@@ -704,7 +697,6 @@ export function VaultView({
   onExportLibraryItem,
   onExportAllLibrary,
 }: VaultViewProps) {
-  const [tab, setTab] = useState<"device" | "library">(() => loadVaultTabPref(connected));
   const [libraryViewMode, setLibraryViewMode] = useState<"grouped" | "flat">(loadLibraryViewPref);
   const [openFolderKey, setOpenFolderKey] = useState<string | null>(null);
   const [renderedFolder, setRenderedFolder] = useState<LibraryFolderGroup | null>(null);
@@ -722,15 +714,6 @@ export function VaultView({
     setLibraryViewMode(next);
     try {
       localStorage.setItem(STORAGE_VAULT_LIBRARY_VIEW, next);
-    } catch {
-      // Ignore storage errors
-    }
-  };
-
-  const handleChangeTab = (next: "device" | "library") => {
-    setTab(next);
-    try {
-      localStorage.setItem(STORAGE_VAULT_TAB, next);
     } catch {
       // Ignore storage errors
     }
@@ -1466,12 +1449,14 @@ export function VaultView({
                     );
                   }
 
-                  // Apple / iOS-style Stacked Card Folder for 2+ related versions (Original + Optimized Variants)
+                  // Distinctive Apple-style Frosted Card Folder with Folder Tab + Fanned Peeking Cards + 2x2 Mini-Grid
                   const previewItems = group.items.slice(0, 4);
                   const extraCount = Math.max(0, group.items.length - 4);
                   const variantCount = group.original
                     ? group.items.length - 1
                     : group.items.length;
+                  const peekLeft = group.items[1] ?? group.items[0];
+                  const peekRight = group.items[2] ?? group.items[0];
 
                   return (
                     <div
@@ -1479,15 +1464,40 @@ export function VaultView({
                       onClick={() => setOpenFolderKey(group.key)}
                       className="group cursor-pointer"
                     >
-                      <div className="relative pt-1.5">
-                        {/* Stacked back-card silhouettes that subtly fan upward on hover */}
-                        <div className="pointer-events-none absolute top-0 right-2.5 left-2.5 h-3 rounded-t-xl border border-black/8 bg-neutral-300/75 transition-transform duration-200 group-hover:-translate-y-0.5 dark:border-white/10 dark:bg-neutral-700/70" />
-                        <div className="pointer-events-none absolute top-0.5 right-1.5 left-1.5 h-3 rounded-t-xl border border-black/10 bg-neutral-200/90 transition-transform duration-200 group-hover:-translate-y-0.5 dark:border-white/12 dark:bg-neutral-800/90" />
+                      <div className="relative aspect-square w-full">
+                        {/* Folder Backplate + Top-Left Folder Ear Tab */}
+                        <div className="pointer-events-none absolute inset-x-0 top-2.5 bottom-0 rounded-xl border border-blue-500/25 bg-gradient-to-b from-blue-100/90 to-slate-200/80 shadow-xs dark:border-blue-400/25 dark:from-blue-950/75 dark:to-neutral-900/90" />
+                        <div className="pointer-events-none absolute top-0 left-0 flex h-3.5 w-[46%] items-center gap-1 rounded-t-[9px] border border-b-0 border-blue-500/25 bg-blue-100/95 px-2 dark:border-blue-400/25 dark:bg-blue-950/85">
+                          <span className="h-1.5 w-1.5 rounded-full bg-blue-500 dark:bg-blue-400" />
+                          <span className="truncate font-mono text-[8.5px] font-medium text-blue-700 tabular-nums dark:text-blue-300">
+                            {group.items.length} 项
+                          </span>
+                        </div>
 
-                        {/* Main frosted card folder container with 2-split or 2x2 mini-thumbnails */}
-                        <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-neutral-900/95 p-1.5 shadow-sm outline-1 -outline-offset-1 outline-black/12 transition-transform duration-200 group-hover:scale-[1.015] dark:bg-neutral-900 dark:outline-white/15">
+                        {/* Fanned Real-Thumbnail Cards Peeking Out of the Folder Pocket */}
+                        <div className="pointer-events-none absolute top-2 right-5 left-3 h-10 -rotate-5 overflow-hidden rounded-lg border border-black/10 bg-neutral-900 shadow-sm transition-transform duration-200 ease-out group-hover:-translate-y-1.5 group-hover:-rotate-8 dark:border-white/15">
+                          {peekLeft?.thumbnail && (
+                            <img
+                              src={peekLeft.thumbnail}
+                              alt=""
+                              className="h-full w-full object-cover opacity-90"
+                            />
+                          )}
+                        </div>
+                        <div className="pointer-events-none absolute top-2 right-2.5 left-6 h-10 rotate-5 overflow-hidden rounded-lg border border-black/10 bg-neutral-900 shadow-sm transition-transform duration-200 ease-out group-hover:-translate-y-1.5 group-hover:rotate-8 dark:border-white/15">
+                          {peekRight?.thumbnail && (
+                            <img
+                              src={peekRight.thumbnail}
+                              alt=""
+                              className="h-full w-full object-cover opacity-90"
+                            />
+                          )}
+                        </div>
+
+                        {/* Front Frosted Glass Folder Pocket with 2-up / 2x2 Thumbnail Grid */}
+                        <div className="absolute inset-x-0 top-4 bottom-0 flex flex-col overflow-hidden rounded-xl border border-blue-500/30 bg-gradient-to-b from-white/94 via-slate-50/92 to-blue-50/88 p-1.5 shadow-[0_6px_16px_rgba(37,99,235,0.10),inset_0_1px_0_rgba(255,255,255,0.9)] backdrop-blur-md transition-all duration-200 group-hover:border-blue-500/50 group-hover:shadow-[0_8px_20px_rgba(37,99,235,0.16)] dark:border-blue-400/28 dark:from-neutral-800/94 dark:via-neutral-900/92 dark:to-blue-950/65 dark:shadow-[0_6px_16px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.12)]">
                           <div
-                            className={`grid h-full w-full gap-1 ${
+                            className={`grid min-h-0 flex-1 gap-1 ${
                               previewItems.length === 2 ? "grid-cols-2" : "grid-cols-2 grid-rows-2"
                             }`}
                           >
@@ -1497,7 +1507,7 @@ export function VaultView({
                               return (
                                 <div
                                   key={sub.id}
-                                  className="relative overflow-hidden rounded-[7px] bg-neutral-950 ring-1 ring-white/10"
+                                  className="relative overflow-hidden rounded-[6px] bg-neutral-950 ring-1 ring-black/10 dark:ring-white/12"
                                 >
                                   {sub.thumbnail ? (
                                     <img
@@ -1511,7 +1521,7 @@ export function VaultView({
                                     </div>
                                   )}
                                   {isOrigSlot && (
-                                    <span className="absolute top-0.5 left-0.5 rounded bg-blue-600/90 px-1 py-px text-[8px] font-medium leading-tight text-white">
+                                    <span className="absolute top-0.5 left-0.5 rounded bg-blue-600/92 px-1 py-px text-[8px] font-medium leading-tight text-white shadow-xs">
                                       原
                                     </span>
                                   )}
@@ -1525,25 +1535,29 @@ export function VaultView({
                             })}
                           </div>
 
-                          {/* Folder count badge */}
-                          <span className="pointer-events-none absolute right-1.5 bottom-1.5 inline-flex items-center gap-1 rounded-full bg-black/72 px-1.5 py-0.5 font-mono text-[9px] font-medium text-white backdrop-blur-md tabular-nums">
-                            <Layers className="h-2.5 w-2.5 text-blue-300" />
-                            <span>{group.items.length}</span>
-                          </span>
+                          {/* Subtle Hover Hint Pill */}
+                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-blue-950/15 opacity-0 backdrop-blur-[1px] transition-opacity duration-150 group-hover:opacity-100">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-blue-600/95 px-2.5 py-1 text-[10px] font-medium text-white shadow-md">
+                              <Layers className="h-3 w-3" />
+                              <span>展开 {group.items.length} 个版本</span>
+                            </span>
+                          </div>
                         </div>
                       </div>
 
                       <div className="mt-1.5 px-0.5">
-                        <AppTooltip content={`${group.title}（点击展开分组卡片）`} side="bottom">
-                          <div className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
-                            {group.title}
+                        <AppTooltip content={`${group.title}（点击展开分组文件夹）`} side="bottom">
+                          <div className="flex items-center gap-1">
+                            <FolderOpen className="h-3 w-3 shrink-0 text-blue-600 dark:text-blue-400" />
+                            <span className="max-w-full truncate text-[11px] font-medium text-neutral-900 dark:text-white">
+                              {group.title}
+                            </span>
                           </div>
                         </AppTooltip>
-                        <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal text-neutral-400 tabular-nums">
-                          <span className="truncate">
+                        <div className="mt-0.5 flex items-center justify-between text-[10px] font-normal tabular-nums">
+                          <span className="truncate text-blue-600/85 dark:text-blue-400/90">
                             {group.original ? `原图 + ${variantCount} 优化版` : `${group.items.length} 个版本`}
                           </span>
-                          <span className="shrink-0 text-blue-600 dark:text-blue-400">展开</span>
                         </div>
                       </div>
                     </div>

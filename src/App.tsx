@@ -19,6 +19,10 @@ import {
   FlashOptimizerModal,
   type FlashOptimizerTarget,
 } from "@/components/FlashOptimizerModal";
+import {
+  FlashSpaceReplaceModal,
+  type PendingFlashOverflowUpload,
+} from "@/components/FlashSpaceReplaceModal";
 import { FloatingInspector } from "@/components/FloatingInspector";
 import { StudioStage } from "@/components/StudioStage";
 import {
@@ -98,16 +102,52 @@ const STORAGE_AUTO_RECONNECT = "matrix-studio:auto-reconnect";
 const STORAGE_MEASURED_BPS = "matrix-studio:measured-bps";
 const STORAGE_FLASH_CAPACITY_MAP = "keypane:flash-capacity-map";
 const STORAGE_ACTIVE_VIEW = "keypane:active-view";
+const STORAGE_VAULT_TAB = "keypane:vault-tab";
 const DEFAULT_FLASH_CAPACITY_MB = 15;
 
-function loadActiveViewPref(): WorkspaceView {
+type VaultSubTab = "device" | "library";
+
+function parseHashRoute(hash: string): { view: WorkspaceView; vaultTab?: VaultSubTab } | null {
+  const clean = hash.replace(/^#\/?/, "").trim().toLowerCase();
+  if (!clean) return null;
+  if (clean === "studio" || clean === "editor") return { view: "studio" };
+  if (clean === "flash" || clean === "device" || clean === "vault/device" || clean === "vault/flash") {
+    return { view: "vault", vaultTab: "device" };
+  }
+  if (clean === "library" || clean === "vault/library" || clean === "local") {
+    return { view: "vault", vaultTab: "library" };
+  }
+  if (clean === "vault") return { view: "vault" };
+  return null;
+}
+
+function routeToHash(view: WorkspaceView, vaultTab: VaultSubTab): string {
+  if (view === "studio") return "#/studio";
+  return vaultTab === "library" ? "#/library" : "#/flash";
+}
+
+function loadInitialRoute(): { view: WorkspaceView; vaultTab: VaultSubTab } {
+  let savedTab: VaultSubTab = "device";
+  let savedView: WorkspaceView = "studio";
   try {
-    const raw = localStorage.getItem(STORAGE_ACTIVE_VIEW);
-    if (raw === "studio" || raw === "vault") return raw;
+    const rawTab = localStorage.getItem(STORAGE_VAULT_TAB);
+    if (rawTab === "device" || rawTab === "library") savedTab = rawTab;
+    const rawView = localStorage.getItem(STORAGE_ACTIVE_VIEW);
+    if (rawView === "studio" || rawView === "vault") savedView = rawView;
   } catch {
     // Ignore storage errors
   }
-  return "studio";
+
+  if (typeof window !== "undefined") {
+    const parsed = parseHashRoute(window.location.hash);
+    if (parsed) {
+      return {
+        view: parsed.view,
+        vaultTab: parsed.vaultTab ?? savedTab,
+      };
+    }
+  }
+  return { view: savedView, vaultTab: savedTab };
 }
 
 function cleanGroupStem(name: string): string {
@@ -230,7 +270,9 @@ function computeFitScale(
 
 export function App() {
   const [theme, setTheme] = useState<AppTheme>("light");
-  const [activeView, setActiveView] = useState<WorkspaceView>(loadActiveViewPref);
+  const initialRoute = useMemo(() => loadInitialRoute(), []);
+  const [activeView, setActiveView] = useState<WorkspaceView>(initialRoute.view);
+  const [vaultTab, setVaultTab] = useState<VaultSubTab>(initialRoute.vaultTab);
 
   // Device & HID State
   const [connected, setConnected] = useState(false);
@@ -249,6 +291,8 @@ export function App() {
   const [deviceFiles, setDeviceFiles] = useState<DeviceFileEntry[]>([]);
   const [devicePreviews, setDevicePreviews] = useState<Record<string, DevicePreviewRecord>>({});
   const [optimizerTarget, setOptimizerTarget] = useState<FlashOptimizerTarget | null>(null);
+  const [pendingOverflowUpload, setPendingOverflowUpload] =
+    useState<PendingFlashOverflowUpload | null>(null);
   const [pendingRecoveryOp, setPendingRecoveryOp] = useState<PendingOperationRecord | null>(null);
   const [batchStatus, setBatchStatus] = useState<string | null>(null);
   const [loadingFiles, setLoadingFiles] = useState(false);
@@ -314,10 +358,31 @@ export function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_ACTIVE_VIEW, activeView);
+      localStorage.setItem(STORAGE_VAULT_TAB, vaultTab);
     } catch {
       // Ignore storage errors
     }
-  }, [activeView]);
+    const targetHash = routeToHash(activeView, vaultTab);
+    if (window.location.hash !== targetHash) {
+      // Push cleanly on navigation so browser Back/Forward jumps between #/studio, #/flash, #/library
+      if (!window.location.hash) {
+        window.history.replaceState(null, "", targetHash);
+      } else {
+        window.location.hash = targetHash;
+      }
+    }
+  }, [activeView, vaultTab]);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      const parsed = parseHashRoute(window.location.hash);
+      if (!parsed) return;
+      setActiveView(parsed.view);
+      if (parsed.vaultTab) setVaultTab(parsed.vaultTab);
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
 
   useEffect(() => {
     deviceFilesRef.current = deviceFiles;
@@ -401,9 +466,15 @@ export function App() {
     [deviceCapacityKey],
   );
 
-  const checkFlashSpaceForUpload = useCallback(
-    (fileName: string, nextBytes: number, replacingOldSize?: number): boolean => {
-      if (flashCapacityBytes === null || !hidClient.isConnected) return true;
+  const evaluateFlashSpace = useCallback(
+    (
+      fileName: string,
+      nextBytes: number,
+      replacingOldSize?: number,
+    ):
+      | { ok: true }
+      | { ok: false; availableBytes: number; overflowBytes: number } => {
+      if (flashCapacityBytes === null || !hidClient.isConnected) return { ok: true };
       const currentUsed = deviceFilesRef.current.reduce((sum, f) => sum + f.size, 0);
       let pendingDelta = activeTaskRef.current?.reservedBytes ?? 0;
       for (const t of taskQueueRef.current) {
@@ -416,19 +487,18 @@ export function App() {
               (f) => f.name.toUpperCase() === fileName.toUpperCase(),
             )?.size ?? 0);
       const delta = nextBytes - existingSize;
-      if (delta <= 0) return true;
+      if (delta <= 0) return { ok: true };
 
       const projectedBefore = Math.max(0, currentUsed + pendingDelta);
       const projectedAfter = projectedBefore + delta;
       if (projectedAfter > flashCapacityBytes) {
-        const avail = Math.max(0, flashCapacityBytes - projectedBefore);
-        const overflow = projectedAfter - flashCapacityBytes;
-        toast.error("键盘闪存空间不足，已拦截写入", {
-          description: `写入 ${fileName} 需 ${formatBytes(nextBytes)}，预计剩余约 ${formatBytes(avail)}（超出 ${formatBytes(overflow)}）。请先删除/瘦身旧文件，或点击容量条调整上限。`,
-        });
-        return false;
+        return {
+          ok: false,
+          availableBytes: Math.max(0, flashCapacityBytes - projectedBefore),
+          overflowBytes: projectedAfter - flashCapacityBytes,
+        };
       }
-      return true;
+      return { ok: true };
     },
     [flashCapacityBytes],
   );
@@ -1908,9 +1978,22 @@ export function App() {
       binary: Uint8Array,
       taskLabel: string,
       successDesc?: string,
+      skipSpaceCheck = false,
     ): boolean => {
-      if (!checkFlashSpaceForUpload(safeName, binary.length)) {
-        return false;
+      if (!skipSpaceCheck) {
+        const space = evaluateFlashSpace(safeName, binary.length);
+        if (!space.ok) {
+          setPendingOverflowUpload({
+            safeName,
+            binary: binary.slice(),
+            taskLabel,
+            successDesc,
+            requiredBytes: binary.length,
+            availableBytes: space.availableBytes,
+            overflowBytes: space.overflowBytes,
+          });
+          return false;
+        }
       }
       const existingSize =
         deviceFilesRef.current.find((f) => f.name.toUpperCase() === safeName.toUpperCase())
@@ -1980,12 +2063,135 @@ export function App() {
     },
     [
       cacheDeviceBytes,
-      checkFlashSpaceForUpload,
       enqueueHidTask,
+      evaluateFlashSpace,
       recordMeasuredSpeed,
       refreshDeviceFiles,
       scanDeviceCovers,
     ],
+  );
+
+  /**
+   * Atomic delete-selected-old-files -> upload-new-file inside FIFO HID queue
+   * triggered when the user picks old flash files to replace on space overflow.
+   */
+  const handleConfirmDeleteAndUpload = useCallback(
+    (pending: PendingFlashOverflowUpload, filesToDelete: DeviceFileEntry[]) => {
+      setPendingOverflowUpload(null);
+      const binaryCopy = pending.binary.slice();
+      const freedBytes = filesToDelete.reduce((sum, f) => sum + f.size, 0);
+      const netReserved = binaryCopy.length - freedBytes;
+
+      enqueueHidTask(
+        `替换写入 · ${pending.safeName}`,
+        async () => {
+          const controller = new AbortController();
+          abortRef.current = controller;
+          let refreshedFiles: DeviceFileEntry[] = [];
+
+          try {
+            for (let i = 0; i < filesToDelete.length; i++) {
+              const target = resolveLatestDeviceFile(filesToDelete[i]);
+              setTransfer({
+                phase: "opening",
+                direction: "upload",
+                fileName: target.name,
+                transferredBytes: 0,
+                totalBytes: binaryCopy.length,
+                percent: 0,
+                bytesPerSec: 0,
+                etaSeconds: 0,
+                retries: 0,
+                message: `正在清理旧文件 (${i + 1}/${filesToDelete.length}) · ${target.name}...`,
+              });
+              await hidClient.deleteFile(target.index);
+              const oldKey = makeDevicePreviewKey(target.name, target.size);
+              await deleteDevicePreview(oldKey).catch(() => {});
+              setDevicePreviews((prev) => {
+                const next = { ...prev };
+                delete next[oldKey];
+                return next;
+              });
+              // Refresh live indices after each delete so remaining file indices never drift
+              await refreshDeviceFiles(true);
+            }
+
+            await savePendingOperation({
+              kind: "upload",
+              label: `写入键盘闪存 · ${pending.safeName}`,
+              fileName: pending.safeName,
+              totalBytes: binaryCopy.length,
+              binary: binaryCopy,
+              startedAt: Date.now(),
+            }).catch(() => {});
+
+            await hidClient.uploadFile(pending.safeName, binaryCopy, {
+              refreshDisplay: true,
+              onProgress: (p) => {
+                setTransfer(p);
+                recordMeasuredSpeed(p.bytesPerSec);
+              },
+              signal: controller.signal,
+            });
+
+            const dotIdx = pending.safeName.lastIndexOf(".");
+            const uploadedEntry: DeviceFileEntry = {
+              index: deviceFilesRef.current.length,
+              name: pending.safeName,
+              size: binaryCopy.length,
+              ext: dotIdx !== -1 ? pending.safeName.slice(dotIdx + 1).toUpperCase() : "CRS",
+              isSystem: false,
+            };
+            await cacheDeviceBytes(uploadedEntry, binaryCopy, true).catch(() => {});
+
+            toast.success(`替换写入成功：${pending.safeName}`, {
+              description: `已清理 ${filesToDelete.length} 个旧文件（释放 ${formatBytes(freedBytes)}）并写入新动画`,
+            });
+            refreshedFiles = await refreshDeviceFiles(true);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg === "ABORTED") {
+              toast.warning("已安全中止替换写入");
+            } else {
+              toast.error("替换写入失败", { description: msg });
+            }
+            await refreshDeviceFiles(true);
+          } finally {
+            await clearPendingOperation().catch(() => {});
+            abortRef.current = null;
+            setTransfer(null);
+          }
+
+          if (refreshedFiles.length > 0 && taskQueueRef.current.length === 0) {
+            await scanDeviceCovers(refreshedFiles, true);
+          }
+        },
+        `upload:${pending.safeName}`,
+        netReserved,
+      );
+    },
+    [
+      cacheDeviceBytes,
+      enqueueHidTask,
+      recordMeasuredSpeed,
+      refreshDeviceFiles,
+      resolveLatestDeviceFile,
+      scanDeviceCovers,
+    ],
+  );
+
+  const handleForceOverflowUpload = useCallback(
+    (pending: PendingFlashOverflowUpload) => {
+      setPendingOverflowUpload(null);
+      enqueueDirectBinaryUpload(
+        pending.safeName,
+        pending.binary,
+        pending.taskLabel,
+        pending.successDesc,
+        true,
+      );
+    },
+    [enqueueDirectBinaryUpload],
   );
 
   const archiveOptimizedVariant = useCallback(
@@ -2202,6 +2408,53 @@ export function App() {
     }
   };
 
+  const handleSaveOptimizedOnly = async (
+    file: DeviceFileEntry,
+    optimizedBinary: Uint8Array,
+    optimizedFrames: DecodedFrame[],
+    optimizeMeta?: LibraryOptimizeMeta,
+  ) => {
+    const currentTarget = optimizerTarget;
+    setOptimizerTarget(null);
+
+    const resolvedGroupId =
+      currentTarget?.sourceGroupId || `flash_${cleanGroupStem(file.name).toUpperCase()}`;
+    const resolvedGroupName =
+      currentTarget?.sourceGroupName || cleanGroupStem(file.name);
+    const resolvedWidth = currentTarget?.width ?? screenSpec.width;
+    const resolvedHeight = currentTarget?.height ?? screenSpec.height;
+    const savedPct = Math.max(
+      0,
+      Math.round((1 - optimizedBinary.length / Math.max(1, file.size)) * 100),
+    );
+    const meta: LibraryOptimizeMeta = optimizeMeta
+      ? { ...optimizeMeta, savedPercent: savedPct }
+      : {
+          presetLabel: "智能优化",
+          maxFrames: optimizedFrames.length,
+          savedPercent: savedPct,
+        };
+
+    try {
+      await archiveOptimizedVariant({
+        binary: optimizedBinary,
+        frames: optimizedFrames,
+        width: resolvedWidth,
+        height: resolvedHeight,
+        groupId: resolvedGroupId,
+        groupName: resolvedGroupName,
+        meta,
+      });
+      toast.success(`已仅保存至本地收藏库`, {
+        description: `${meta.presetLabel} · ${optimizedFrames.length}F · ${formatBytes(optimizedBinary.length)}${savedPct > 0 ? `（省 ${savedPct}%）` : ""}，已归入「${resolvedGroupName}」分组`,
+      });
+    } catch (err) {
+      toast.error("保存至本地库失败", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   /**
    * Safe in-place replacement or direct optimized upload on keyboard flash (queued cleanly if HID is busy):
    */
@@ -2261,7 +2514,20 @@ export function App() {
     }
 
     const latestBeforeReplace = resolveLatestDeviceFile(file);
-    if (!checkFlashSpaceForUpload(latestBeforeReplace.name, optimizedBinary.length, latestBeforeReplace.size)) {
+    const replaceSpace = evaluateFlashSpace(
+      latestBeforeReplace.name,
+      optimizedBinary.length,
+      latestBeforeReplace.size,
+    );
+    if (!replaceSpace.ok) {
+      setPendingOverflowUpload({
+        safeName: latestBeforeReplace.name,
+        binary: optimizedBinary.slice(),
+        taskLabel: `优化替换 · ${latestBeforeReplace.name}`,
+        requiredBytes: optimizedBinary.length,
+        availableBytes: replaceSpace.availableBytes,
+        overflowBytes: replaceSpace.overflowBytes,
+      });
       return;
     }
 
@@ -2390,8 +2656,17 @@ export function App() {
     setTargetFileName(safeName);
     const binarySnapshot = activeCompiled.binary.slice();
 
-    if (!checkFlashSpaceForUpload(safeName, binarySnapshot.length)) {
-      throw new Error("闪存空间不足");
+    const uploadSpace = evaluateFlashSpace(safeName, binarySnapshot.length);
+    if (!uploadSpace.ok) {
+      setPendingOverflowUpload({
+        safeName,
+        binary: binarySnapshot,
+        taskLabel: `写入键盘 · ${safeName}`,
+        requiredBytes: binarySnapshot.length,
+        availableBytes: uploadSpace.availableBytes,
+        overflowBytes: uploadSpace.overflowBytes,
+      });
+      return;
     }
 
     const existingSize =
@@ -2960,6 +3235,8 @@ export function App() {
         ) : (
           <VaultView
             connected={connected}
+            activeTab={vaultTab}
+            onChangeTab={setVaultTab}
             deviceName={deviceName}
             isBusy={isQueueBusy}
             deviceFiles={deviceFiles}
@@ -3046,7 +3323,19 @@ export function App() {
         isBusy={isQueueBusy}
         remainingFlashBytes={remainingFlashBytes}
         onClose={() => setOptimizerTarget(null)}
+        onSaveOptimizedOnly={handleSaveOptimizedOnly}
         onConfirmReplace={handleConfirmReplaceOptimized}
+      />
+
+      {/* Flash Space Overflow — Pick Old Files to Delete & Continue Upload */}
+      <FlashSpaceReplaceModal
+        pending={pendingOverflowUpload}
+        deviceFiles={deviceFiles}
+        devicePreviews={devicePreviews}
+        isBusy={isQueueBusy}
+        onClose={() => setPendingOverflowUpload(null)}
+        onConfirmDeleteAndUpload={handleConfirmDeleteAndUpload}
+        onForceUpload={handleForceOverflowUpload}
       />
 
       {/* Interrupted Operation Recovery Dialog */}
