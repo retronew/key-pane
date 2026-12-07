@@ -177,6 +177,7 @@ export function StudioStage({
   const cropCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const hwCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const transformRef = useRef<ActiveTransform | null>(null);
+  const frameIndexRef = useRef(0);
 
   const hasMedia = sourceFrames.length > 0;
   const activeList =
@@ -202,6 +203,26 @@ export function StudioStage({
       : Math.max(0, activeList.length - 1);
 
   const safeFrameIndex = Math.max(rangeStart, Math.min(rangeEnd, frameIndex));
+  const canPlay = activeList.length > 1 && rangeEnd > rangeStart;
+
+  const playbackRef = useRef({
+    activeList,
+    rangeStart,
+    rangeEnd,
+    viewMode,
+    speed: settings.speed,
+  });
+
+  useEffect(() => {
+    playbackRef.current = {
+      activeList,
+      rangeStart,
+      rangeEnd,
+      viewMode,
+      speed: settings.speed,
+    };
+    frameIndexRef.current = safeFrameIndex;
+  }, [activeList, rangeStart, rangeEnd, viewMode, settings.speed, safeFrameIndex]);
 
   const holeW = PREVIEW_REF_W;
   const holeH = Math.round((screenSpec.height / screenSpec.width) * PREVIEW_REF_W);
@@ -240,22 +261,57 @@ export function StudioStage({
     return () => window.removeEventListener("resize", syncDpr);
   }, []);
 
+  // Continuous ref-driven playback loop: never stalls or resets when previewFrames/settings update
   useEffect(() => {
-    if (!isPlaying || activeList.length <= 1) return;
-    const current = activeList[safeFrameIndex];
-    const baseDelay = current?.delay || 100;
-    const effectiveDelay =
-      viewMode === "hardware"
-        ? Math.max(20, baseDelay)
-        : Math.max(20, Math.round(baseDelay / Math.max(0.1, settings.speed)));
+    if (!isPlaying || !canPlay) return;
+    let cancelled = false;
+    let timer = 0;
 
-    const timer = window.setTimeout(() => {
-      const next = safeFrameIndex + 1;
-      setFrameIndex(next > rangeEnd ? rangeStart : next);
-    }, effectiveDelay);
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const {
+        activeList: list,
+        rangeStart: start,
+        rangeEnd: end,
+        viewMode: mode,
+        speed,
+      } = playbackRef.current;
 
-    return () => clearTimeout(timer);
-  }, [isPlaying, safeFrameIndex, activeList, rangeStart, rangeEnd, viewMode, settings.speed]);
+      if (list.length <= 1 || end <= start) return;
+
+      const cur = Math.max(start, Math.min(end, frameIndexRef.current));
+      const current = list[cur];
+      const baseDelay = current?.delay || 100;
+      const effectiveDelay =
+        mode === "hardware"
+          ? Math.max(20, baseDelay)
+          : Math.max(20, Math.round(baseDelay / Math.max(0.1, speed)));
+
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        const latest = playbackRef.current;
+        if (latest.activeList.length <= 1 || latest.rangeEnd <= latest.rangeStart) {
+          scheduleNext();
+          return;
+        }
+        const latestCur = Math.max(
+          latest.rangeStart,
+          Math.min(latest.rangeEnd, frameIndexRef.current),
+        );
+        const next =
+          latestCur + 1 > latest.rangeEnd ? latest.rangeStart : latestCur + 1;
+        frameIndexRef.current = next;
+        setFrameIndex(next);
+        scheduleNext();
+      }, effectiveDelay);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [isPlaying, canPlay]);
 
   useEffect(() => {
     const frame = activeList[safeFrameIndex];
@@ -267,7 +323,7 @@ export function StudioStage({
       canvas.height = frame.imageData.height;
     }
     canvas.getContext("2d", { willReadFrequently: true })?.putImageData(frame.imageData, 0, 0);
-  }, [activeList, safeFrameIndex, viewMode]);
+  }, [activeList, safeFrameIndex, viewMode, hwZoom]);
 
   const startTransform = (mode: TransformMode, e: React.PointerEvent<HTMLElement>) => {
     if (!hasMedia || viewMode !== "crop" || e.button !== 0) return;
@@ -790,7 +846,17 @@ export function StudioStage({
                 aria-label="预览模式"
                 size="sm"
                 value={viewMode}
-                onValueChange={setViewMode}
+                onValueChange={(nextMode) => {
+                  setViewMode(nextMode);
+                  const nextLen =
+                    nextMode === "hardware" && previewFrames.length > 0
+                      ? previewFrames.length
+                      : sourceFrames.length;
+                  const nextClamped =
+                    nextLen > 0 ? Math.max(0, Math.min(nextLen - 1, safeFrameIndex)) : 0;
+                  frameIndexRef.current = nextClamped;
+                  setFrameIndex(nextClamped);
+                }}
                 options={[
                   { value: "crop", label: "编辑画布", icon: <Crop className="h-3 w-3" /> },
                   {
@@ -1132,6 +1198,7 @@ export function StudioStage({
                 durationLabel={stats ? `${stats.durationSec.toFixed(2)}s` : undefined}
                 onSeek={(idx) => {
                   setIsPlaying(false);
+                  frameIndexRef.current = idx;
                   setFrameIndex(idx);
                 }}
                 onChangeTrim={(nextStart, nextEnd) => {
@@ -1165,7 +1232,9 @@ export function StudioStage({
                     disabled={activeList.length <= 1}
                     onClick={() => {
                       setIsPlaying(false);
-                      setFrameIndex((p) => (p <= rangeStart ? rangeEnd : p - 1));
+                      const next = safeFrameIndex <= rangeStart ? rangeEnd : safeFrameIndex - 1;
+                      frameIndexRef.current = next;
+                      setFrameIndex(next);
                     }}
                   >
                     <SkipBack />
@@ -1186,7 +1255,9 @@ export function StudioStage({
                     disabled={activeList.length <= 1}
                     onClick={() => {
                       setIsPlaying(false);
-                      setFrameIndex((p) => (p >= rangeEnd ? rangeStart : p + 1));
+                      const next = safeFrameIndex >= rangeEnd ? rangeStart : safeFrameIndex + 1;
+                      frameIndexRef.current = next;
+                      setFrameIndex(next);
                     }}
                   >
                     <SkipForward />

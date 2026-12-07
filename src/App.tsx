@@ -1,5 +1,5 @@
 import { FileUp, RotateCcw } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   GlassDialog,
   GlassDialogClose,
@@ -71,6 +71,7 @@ import {
   type DecodedFrame,
   type DeviceFileEntry,
   type EditSettings,
+  type EncodedAnimationStats,
   type FitMode,
   type LibraryItem,
   type ScreenSpec,
@@ -85,6 +86,7 @@ interface InternalQueuedTask {
 }
 
 const PREVIEW_REF_W = 240;
+const EMPTY_FRAMES: DecodedFrame[] = [];
 const STORAGE_LAST_DEVICE = "matrix-studio:last-device";
 const STORAGE_AUTO_RECONNECT = "matrix-studio:auto-reconnect";
 const STORAGE_MEASURED_BPS = "matrix-studio:measured-bps";
@@ -204,6 +206,18 @@ export function App() {
   const queueRunningRef = useRef(false);
   const autoReconnectRef = useRef(autoReconnect);
   const manualDisconnectRef = useRef(false);
+  const measuredSpeedBpsRef = useRef(measuredSpeedBps);
+  const lastSpeedUpdateAtRef = useRef(0);
+
+  const recordMeasuredSpeed = useCallback((bps: number) => {
+    if (!Number.isFinite(bps) || bps <= 2000) return;
+    measuredSpeedBpsRef.current = bps;
+    const now = performance.now();
+    if (now - lastSpeedUpdateAtRef.current >= 1000) {
+      lastSpeedUpdateAtRef.current = now;
+      setMeasuredSpeedBps(bps);
+    }
+  }, []);
 
   useEffect(() => {
     deviceFilesRef.current = deviceFiles;
@@ -552,7 +566,9 @@ export function App() {
           if (!res) {
             // Fallback to main-thread compile only if Worker isn't supported
             if (typeof Worker === "undefined") {
-              setCompiled(compileAnimation(sourceFrames, screenSpec, settings, measuredSpeedBps));
+              setCompiled(
+                compileAnimation(sourceFrames, screenSpec, settings, measuredSpeedBpsRef.current),
+              );
             }
             return;
           }
@@ -577,7 +593,10 @@ export function App() {
               usedWasm: res.usedWasm,
               durationSec,
               effectiveFps,
-              estimatedUploadSec: Math.max(0.5, binary.length / Math.max(1000, measuredSpeedBps)),
+              estimatedUploadSec: Math.max(
+                0.5,
+                binary.length / Math.max(1000, measuredSpeedBpsRef.current),
+              ),
             },
           });
         });
@@ -587,15 +606,19 @@ export function App() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [
-    renderedBase,
-    sourceFrames,
-    screenSpec,
-    settings,
-    measuredSpeedBps,
-  ]);
+  }, [renderedBase, sourceFrames, screenSpec, settings]);
 
   const activeCompiled = sourceFrames.length > 0 ? compiled : null;
+  const activeStats = useMemo<EncodedAnimationStats | null>(() => {
+    if (!activeCompiled) return null;
+    return {
+      ...activeCompiled.stats,
+      estimatedUploadSec: Math.max(
+        0.5,
+        activeCompiled.stats.totalBytes / Math.max(1000, measuredSpeedBps),
+      ),
+    };
+  }, [activeCompiled, measuredSpeedBps]);
 
   const refreshDeviceFiles = useCallback(async (silent = false): Promise<DeviceFileEntry[]> => {
     if (!hidClient.isConnected) return [];
@@ -757,6 +780,8 @@ export function App() {
       height: number,
       blueprint?: LibraryItem["blueprint"],
     ) => {
+      setRenderedBase(null);
+      setCompiled(null);
       setSourceFrames(frames);
       setSourceName(name);
       setSourceSize({ width, height });
@@ -1073,7 +1098,7 @@ export function App() {
                 ...p,
                 message: `扫描封面 (${i + 1}/${targets.length}) ${file.name}`,
               });
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1101,7 +1126,7 @@ export function App() {
         setBatchStatus(null);
       }
     },
-    [cacheDeviceBytes],
+    [cacheDeviceBytes, recordMeasuredSpeed],
   );
 
   useEffect(() => {
@@ -1156,7 +1181,7 @@ export function App() {
               ...p,
               message: `加载动图 (${i + 1}/${targets.length}) ${file.name}`,
             });
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            recordMeasuredSpeed(p.bytesPerSec);
           },
           controller.signal,
         );
@@ -1248,7 +1273,7 @@ export function App() {
               ...p,
               message: `同步到本地库 (${i + 1}/${targets.length}) ${file.name}`,
             });
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            recordMeasuredSpeed(p.bytesPerSec);
           },
           controller.signal,
         );
@@ -1329,7 +1354,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer(p);
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1365,7 +1390,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer(p);
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1412,7 +1437,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer(p);
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1469,7 +1494,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer(p);
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1515,7 +1540,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer(p);
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1570,7 +1595,7 @@ export function App() {
             latest,
             (p) => {
               setTransfer({ ...p, message: `读取 ${latest.name} 准备智能优化...` });
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             controller.signal,
           );
@@ -1652,7 +1677,7 @@ export function App() {
             refreshDisplay: true,
             onProgress: (p) => {
               setTransfer({ ...p, message: `正在写入优化版 ${latest.name}...` });
-              if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+              recordMeasuredSpeed(p.bytesPerSec);
             },
             signal: controller.signal,
           });
@@ -1742,7 +1767,7 @@ export function App() {
           refreshDisplay: true,
           onProgress: (p) => {
             setTransfer(p);
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            recordMeasuredSpeed(p.bytesPerSec);
           },
           signal: controller.signal,
         });
@@ -1840,7 +1865,7 @@ export function App() {
           refreshDisplay: true,
           onProgress: (p) => {
             setTransfer({ ...p, message: `正在恢复写入 ${safeName}...` });
-            if (p.bytesPerSec > 2000) setMeasuredSpeedBps(p.bytesPerSec);
+            recordMeasuredSpeed(p.bytesPerSec);
           },
           signal: controller.signal,
         });
@@ -2121,12 +2146,12 @@ export function App() {
               theme={theme}
               connected={connected}
               sourceFrames={sourceFrames}
-              previewFrames={activeCompiled?.previewFrames ?? []}
+              previewFrames={activeCompiled?.previewFrames ?? EMPTY_FRAMES}
               sourceName={sourceName}
               sourceSize={sourceSize}
               screenSpec={screenSpec}
               settings={settings}
-              stats={activeCompiled?.stats ?? null}
+              stats={activeStats}
               decodingPercent={decodingPercent}
               isBusy={isTransferring}
               onUpdateSettings={(patch) => setSettings((s) => ({ ...s, ...patch }))}
@@ -2145,7 +2170,7 @@ export function App() {
                 isBusy={isQueueBusy}
                 screenSpec={screenSpec}
                 settings={settings}
-                stats={activeCompiled?.stats ?? null}
+                stats={activeStats}
                 rawFrameCount={sourceFrames.length}
                 targetFileName={targetFileName}
                 uploadResetKey={uploadResetKey}
