@@ -171,7 +171,7 @@ export function FloatingHeader({
   return (
     <header className="shrink-0 border-b border-black/[0.06] bg-white/90 backdrop-blur-xl dark:border-white/[0.07] dark:bg-[#111216]/90">
       {/* Compact 52px Apple desktop toolbar */}
-      <div className="flex h-[52px] items-center justify-between gap-3 px-4">
+      <div className="grid h-[52px] grid-cols-[1fr_auto_1fr] items-center gap-3 px-4">
         {/* Left: Wordmark + High-Contrast Screen Spec Popover Trigger */}
         <div className="flex min-w-0 items-center gap-2.5">
           <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-neutral-900 text-white dark:bg-white dark:text-neutral-950">
@@ -342,6 +342,7 @@ export function FloatingHeader({
         <GlassTabs
           aria-label="工作区切换"
           size="sm"
+          className="justify-self-center"
           value={activeView}
           onValueChange={onChangeView}
           options={[
@@ -364,7 +365,7 @@ export function FloatingHeader({
         />
 
         {/* Right: Uniform compact 32px (sm) Glass actions with AppTooltips */}
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 items-center justify-end gap-2">
           {connected && hasAuxDisplay && (
             <AppTooltip content="同步电脑时间至键盘辅助屏（支持排队）" side="bottom">
               <GlassButton
